@@ -130,6 +130,22 @@ function useKeyboardPads() {
       if (st.trackOptions != null && e.key === 'Escape' && !st.renaming) {
         e.preventDefault(); st.closeTrackOptions(); return;
       }
+      // §5.3 — file context menu overlay
+      if (st.fileCtx) {
+        if (e.key === 'Escape') { e.preventDefault(); st.closeFileCtx(); }
+        if (e.key === 'Enter') { e.preventDefault(); st.confirmDeleteFile(); }
+        return;
+      }
+      // §5.1 — Sets screen: arrows/Enter navigate, → context menu, Escape closes
+      if (st.setsOpen) {
+        const sets = st.sortedSets();
+        if (e.key === 'ArrowUp') { e.preventDefault(); usePush.setState({ setsSel: Math.max(0, st.setsSel - 1) }); return; }
+        if (e.key === 'ArrowDown') { e.preventDefault(); usePush.setState({ setsSel: Math.min(sets.length - 1, st.setsSel + 1) }); return; }
+        if (e.key === 'ArrowRight') { e.preventDefault(); const sv = sets[st.setsSel]; if (sv) st.openFileCtx('set', sv.id); return; }
+        if (e.key === 'Enter') { e.preventDefault(); const sv = sets[st.setsSel]; if (sv) st.openSet(sv.id); return; }
+        if (e.key === 'Escape' || e.key === 'ArrowLeft') { e.preventDefault(); st.toggleSets(); return; }
+        return;
+      }
       // Browse / Hot-Swap Mode: arrows/Enter navigate the display, Escape closes
       if (st.browse || st.swap) {
         if (e.key === 'ArrowUp') { e.preventDefault(); st.browseNav('up'); return; }

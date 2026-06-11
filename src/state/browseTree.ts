@@ -1,6 +1,7 @@
 import { KITS } from '../types';
+import { PACK_DEFS, type PackState, type UserPreset } from './library';
 
-/* Browse Mode menu tree — mirrors manual §4.1 */
+/* Browse Mode menu tree — mirrors manual §4.1; Packs + User Library are §5 */
 
 export type BNode = {
   name: string;
@@ -8,6 +9,10 @@ export type BNode = {
   color?: string;         // colored square (Collections)
   dot?: boolean;          // red favorite dot (Favorites devices)
   children?: BNode[];
+  /* §5 dynamic content */
+  nodeKind?: 'pack' | 'pack-installed' | 'pack-sample' | 'user-preset' | 'available-packs';
+  id?: string;            // pack / preset id
+  rightLabel?: string;    // size / status column (Available Packs page)
 };
 
 const COLLECTIONS: BNode[] = [
@@ -61,10 +66,58 @@ const DEVICE_CATS: BNode[] = [
   },
   { name: 'Max For Live', icon: '⇄' },
   { name: 'Samples', icon: '▦' },
-  { name: 'Packs', icon: '▤' },
-  { name: 'User Library', icon: '⌂' },
+  { name: 'Packs', icon: '▤', children: [] },        // §5.4 — rebuilt dynamically
+  { name: 'User Library', icon: '⌂', children: [] }, // §5.2 — rebuilt dynamically
   { name: 'Current Project', icon: '▣' },
 ];
+
+/* ===== §5 dynamic nodes ===== */
+
+const PACKS_NODE = DEVICE_CATS.find((n) => n.name === 'Packs')!;
+const USERLIB_NODE = DEVICE_CATS.find((n) => n.name === 'User Library')!;
+
+/** §5.4 — rebuild the Packs label: Available Packs page + installed packs. */
+export function rebuildPacksNode(
+  states: Record<string, PackState>,
+  sizeLabel: (id: string) => string,
+  sampleNames: (id: string) => string[],
+) {
+  const stLabel = (id: string): string => {
+    const s = states[id] ?? { status: 'available', progress: 0 };
+    switch (s.status) {
+      case 'downloading': return `${Math.round(s.progress * 100)} % ↓`;
+      case 'paused': return `⏸ ${Math.round(s.progress * 100)} %`;
+      case 'downloaded': return 'Install';
+      case 'installed': return 'Installed';
+      default: return `${sizeLabel(id)} ↓`;
+    }
+  };
+  const available: BNode = {
+    name: 'Available Packs', icon: '▤', nodeKind: 'available-packs',
+    children: PACK_DEFS.map((p) => ({
+      name: p.name, icon: '🗀', nodeKind: 'pack' as const, id: p.id, rightLabel: stLabel(p.id),
+    })),
+  };
+  const installed: BNode[] = PACK_DEFS.filter((p) => states[p.id]?.status === 'installed').map((p) => ({
+    name: p.name, icon: '🗀', nodeKind: 'pack-installed' as const, id: p.id,
+    children: sampleNames(p.id).map((n) => ({ name: n, icon: '▦', nodeKind: 'pack-sample' as const, id: p.id })),
+  }));
+  PACKS_NODE.children = [available, ...installed];
+}
+
+/** §5.2 — rebuild the User Library: All Devices / Defaults / Presets. */
+export function rebuildUserLibraryNode(presets: UserPreset[]) {
+  const leaf = (p: UserPreset): BNode => ({ name: p.name, icon: '▭', nodeKind: 'user-preset', id: p.id });
+  const cats = [...new Set(presets.map((p) => p.category))];
+  USERLIB_NODE.children = [
+    { name: 'All Devices', icon: '▤', children: presets.map(leaf) },
+    { name: 'Defaults', icon: '▤', children: [] },
+    {
+      name: 'Presets', icon: '▤',
+      children: cats.map((c) => ({ name: c, icon: '▤', children: presets.filter((p) => p.category === c).map(leaf) })),
+    },
+  ];
+}
 
 export const BROWSE_ROOT: BNode = {
   name: 'Add', icon: '+',

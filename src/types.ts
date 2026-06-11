@@ -1,8 +1,33 @@
 export type TrackKind = 'drum' | 'synth';
 export type Mode = 'note' | 'drum' | 'session';
 
-/* ===== Devices (manual §4.2) ===== */
-export type DeviceKind = 'instrument' | 'drum_rack' | 'audio_effect' | 'midi_effect';
+/* ===== Devices (manual §4.2) + Racks (§4.3) ===== */
+export type DeviceKind =
+  | 'instrument' | 'audio_effect' | 'midi_effect'
+  | 'instrument_rack' | 'drum_rack' | 'audio_effect_rack' | 'midi_effect_rack';
+
+/** §4.3.1 — one parameter mapped to a macro. */
+export interface MacroMapping {
+  deviceId: number;   // device that owns the parameter
+  device: string;     // device name (for the Edit screen "Macro Mappings" list)
+  slot: number;       // encoder column 0..7 on that device
+  param: string;      // parameter label, e.g. 'Osc 1 Pos'
+}
+
+/** §4.3.1 — a Rack macro (16 per Rack, two banks of 8). */
+export interface Macro {
+  name: string | null;       // custom name from Rename; null = derived
+  value: number;             // 0..1 (displayed as 0..127)
+  min: number;               // 0..1 — §4.3.1.2 Min/Max range
+  max: number;
+  mappings: MacroMapping[];
+}
+
+/** §4.3 — a parallel device chain inside a Rack (a pad, for Drum Racks). */
+export interface Chain {
+  name: string;
+  devices: Device[];
+}
 
 export interface Device {
   id: number;
@@ -11,7 +36,38 @@ export interface Device {
   muted: boolean;     // §4.2 — Mute + display button; params gray out
   preset?: string;    // loaded preset name (drives Hot-Swap category)
   fx: number[];       // 8 generic 0..1 params for effect devices
+  /* §4.3 Rack-only fields */
+  chains?: Chain[];
+  selectedChain?: number;
+  macros?: Macro[];                                // 16 — §4.3.1
+  variations?: { name: string; values: number[] }[]; // §4.3.1.4
 }
+
+export const isRack = (d?: Device | null): boolean => !!d && d.kind.endsWith('_rack');
+
+/** Display icons distinguishing Racks from plain devices — §4.3. */
+export const RACK_ICONS: Partial<Record<DeviceKind, string>> = {
+  instrument_rack: '∷',
+  drum_rack: '⠿',
+  audio_effect_rack: '∷',
+  midi_effect_rack: '∷',
+};
+
+/** Default names for new Racks created via Group / Convert. */
+export const RACK_NAMES: Partial<Record<DeviceKind, string>> = {
+  instrument_rack: 'Instrument Rack',
+  drum_rack: 'Drum Rack',
+  audio_effect_rack: 'Audio Effect Rack',
+  midi_effect_rack: 'MIDI Effect Rack',
+};
+
+/** Encoder labels for the built-in Wavetable instrument page. */
+export const WAVETABLE_LABELS = [
+  'Osc Mix', 'Table', 'Position', 'Filter Type', 'Frequency', 'Resonance', 'Mod Time', 'Mod Amt',
+];
+
+/** Encoder labels for a Drum-Rack pad's Simpler (§4.3, "Each Encoder Affects its Corresponding Parameter"). */
+export const SIMPLER_LABELS = ['Zoom', 'Start', 'End', 'Fade In', 'Fade Out', 'Transpose', 'Gain', 'Mode'];
 
 /** Parameter tab names per device kind — §4.2 "Device Parameter Tabs". */
 export const DEVICE_TABS: Record<DeviceKind, string[]> = {
@@ -19,6 +75,9 @@ export const DEVICE_TABS: Record<DeviceKind, string[]> = {
   drum_rack: ['Main', 'Pads', 'Sends', 'Global'],
   audio_effect: ['Main', 'Global'],
   midi_effect: ['Main', 'Global'],
+  instrument_rack: ['Macros'],
+  audio_effect_rack: ['Macros'],
+  midi_effect_rack: ['Macros'],
 };
 
 /** Per-effect encoder labels (generic 8-knob page). */

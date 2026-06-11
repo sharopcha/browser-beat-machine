@@ -1,3 +1,4 @@
+import { packUrls } from '../state/library';
 import { usePush } from '../state/store';
 import type { SynthParams, Track } from '../types';
 import { KITS } from '../types';
@@ -97,6 +98,8 @@ class Engine {
   /** kit base url -> sample name -> decoded buffer */
   sampleCache = new Map<string, Map<string, AudioBuffer>>();
   loadingKits = new Set<string>();
+  /** §5.4 Packs — sample url -> decoded buffer (shared across packs). */
+  packSampleCache = new Map<string, AudioBuffer>();
 
   ensure() {
     if (this.ctx) {
@@ -193,6 +196,43 @@ class Engine {
     st.showMessage(bufs.size ? `Kit loaded: ${kit.name}` : `Kit unavailable — using synth`);
   }
 
+  /** §5.4.1 — download a Pack's samples one by one, reporting progress.
+   *  Honors pause: stops when the pack's status leaves 'downloading'.
+   *  Returns true when every sample is cached. */
+  async loadPack(
+    urls: string[],
+    onProgress: (done: number, total: number) => void,
+    isActive: () => boolean,
+  ): Promise<boolean> {
+    const ctx = this.ensure();
+    let done = urls.filter((u) => this.packSampleCache.has(u)).length;
+    onProgress(done, urls.length);
+    for (const url of urls) {
+      if (!isActive()) return false; // paused / cancelled
+      if (this.packSampleCache.has(url)) continue;
+      try {
+        const res = await fetch(url);
+        if (res.ok) this.packSampleCache.set(url, await ctx.decodeAudioData(await res.arrayBuffer()));
+      } catch {
+        /* skip missing sample */
+      }
+      done++;
+      onProgress(done, urls.length);
+    }
+    return true;
+  }
+
+  /** Drop a pack's cached samples (Delete Download / Uninstall — §5.4.2). */
+  clearPack(urls: string[]) {
+    urls.forEach((u) => this.packSampleCache.delete(u));
+  }
+
+  /** Buffers of the active installed pack, in pad order. */
+  private packBuffer(urls: string[], idx: number): AudioBuffer | null {
+    if (!urls.length) return null;
+    return this.packSampleCache.get(urls[idx % urls.length]) ?? null;
+  }
+
   /** Map a drum-pad index to a sample of the active kit (rate/gain shape variants). */
   private sampleFor(idx: number): { buf: AudioBuffer; rate: number; gain: number } | null {
     const s = usePush.getState();
@@ -229,6 +269,19 @@ class Engine {
     const g = ctx.createGain();
     g.connect(out);
     const idx = (note - 36 + 16) % 16;
+    // §5.4 — an installed Pack takes over the drum pads when active
+    const ap = usePush.getState().activePack;
+    if (ap) {
+      const buf = this.packBuffer(packUrls(ap), idx);
+      if (buf) {
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        g.gain.setValueAtTime(vel, when);
+        src.connect(g);
+        src.start(when);
+        return;
+      }
+    }
     const smp = this.sampleFor(idx);
     if (smp) {
       const src = ctx.createBufferSource();

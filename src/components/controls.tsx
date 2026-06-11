@@ -65,13 +65,20 @@ function useRotary(value: number, onChange: (v: number) => void) {
   );
 }
 
-export function Encoder({ value, onChange, size = 38, label }: {
+export function Encoder({ value, onChange, size = 38, label, onTouch }: {
   value: number; onChange: (v: number) => void; size?: number; label?: string;
+  /** Fires on pointerdown — emulates touching an encoder on hardware Push (§4.3.1). */
+  onTouch?: () => void;
 }) {
   const onPointerDown = useRotary(value, onChange);
   const angle = -135 + value * 270;
   return (
-    <div className="encoder" style={{ width: size, height: size }} onPointerDown={onPointerDown} title={label}>
+    <div
+      className="encoder"
+      style={{ width: size, height: size }}
+      onPointerDown={(e) => { onTouch?.(); onPointerDown(e); }}
+      title={label}
+    >
       <div className="encoder-cap" style={{ width: size, height: size }}>
         <div className="encoder-mark" style={{ transform: `rotate(${angle}deg)` }} />
       </div>

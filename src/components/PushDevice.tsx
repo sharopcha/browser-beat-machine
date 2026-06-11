@@ -1,8 +1,8 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { engine } from '../audio/engine';
-import { insertRange, usePush } from '../state/store';
+import { flatDevices, insertRange, usePush } from '../state/store';
 import type { SynthParams } from '../types';
-import { LAYOUTS, REPEAT_RATES, SCALES } from '../types';
+import { isRack, LAYOUTS, REPEAT_RATES, SCALES } from '../types';
 import DisplayScreen from './DisplayScreen';
 import PadGrid from './PadGrid';
 import { Encoder, JogWheel, Knob, PushButton } from './controls';
@@ -101,12 +101,18 @@ export default function PushDevice() {
   const deviceRef = useRef<HTMLDivElement>(null);
   const scale = useFitScale(deviceRef);
 
-  const device = t.devices[t.selectedDevice];
+  const flat = flatDevices(t, s.expandedRacks);
+  const entry = flat[Math.min(t.selectedDevice, flat.length - 1)];
+  const device = entry?.d;
+  const deviceIsRack = isRack(device);
   const deviceIsFx = device && (device.kind === 'audio_effect' || device.kind === 'midi_effect');
+  const drumPadDev = device?.kind === 'drum_rack' && s.drumChainSel != null ? device.chains?.[s.drumChainSel]?.devices[0] : undefined;
   // Baseline for the "hold device button + turn encoder" move gesture (§4.2).
   const moveBase = useRef<number | null>(null);
   // Accumulator for jog-wheel browsing.
   const jogAcc = useRef(0);
+  // Hold timer: keeping a Rack's display button pressed reveals its chains (§4.3).
+  const chainTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const setParamRel = (key: keyof SynthParams, d: number) => {
     const v = t.params[key];
@@ -115,17 +121,41 @@ export default function PushDevice() {
     else s.setParam(key, v + d);
   };
 
+  // §4.3.1 — touching an encoder (pointerdown) selects it for Map/Unmap/Edit,
+  // or, in Macro Map mode, assigns the pending parameter to that macro.
+  const onEncoderTouch = (i: number) => {
+    const st = usePush.getState();
+    if (st.macroMap) { st.mapToMacro(st.macroBank * 8 + i); return; }
+    if (st.macroEdit != null) return;
+    usePush.setState({ touchedEnc: i });
+  };
+
   // Encoder absolute-value handler for column i (instrument param or effect param),
   // intercepted by the §4.2 "hold device button + turn encoder" move gesture.
   const onEncoder = (i: number, v: number) => {
     const st = usePush.getState();
+    // §5.1.5 — third encoder switches Set sorting between date and name
+    if (st.setsOpen) {
+      if (i === 2) usePush.setState({ setSortBy: v > 0.5 ? 'name' : 'date' });
+      return;
+    }
     if (st.heldDeviceBtn != null) {
       if (moveBase.current == null) moveBase.current = v;
       if (v - moveBase.current > 0.2) { st.moveDevice(st.heldDeviceBtn, 1); moveBase.current = v; }
       else if (moveBase.current - v > 0.2) { st.moveDevice(st.heldDeviceBtn, -1); moveBase.current = v; }
       return;
     }
-    if (deviceIsFx) { s.setDeviceParam(i, v); return; }
+    // §4.3.1.2 — Edit screen rerouting: enc1 selects macro, enc3 value, enc5 min, enc6 max
+    if (st.macroEdit != null) {
+      if (i === 0) usePush.setState({ macroEdit: Math.min(15, Math.max(0, Math.round(v * 15))) });
+      else if (i === 2) st.setMacroRange('value', v);
+      else if (i === 4) st.setMacroRange('min', v);
+      else if (i === 5) st.setMacroRange('max', v);
+      return;
+    }
+    if (st.macroMap) return; // values not editable while mapping
+    if (deviceIsRack && !drumPadDev) { s.setMacro(st.macroBank * 8 + i, v); return; } // §4.3.1 macros
+    if (deviceIsFx || drumPadDev) { s.setDeviceParam(i, v); return; }
     const k = PARAM_KEYS[i];
     if (k === 'table') s.setParam(k, Math.round(v * 5));
     else if (k === 'filterType') s.setParam(k, Math.round(v * 2));
@@ -133,6 +163,8 @@ export default function PushDevice() {
   };
 
   const encoderValue = (i: number) => {
+    if (deviceIsRack && !drumPadDev) return device?.macros?.[s.macroBank * 8 + i]?.value ?? 0;
+    if (drumPadDev) return drumPadDev.fx[i];
     if (deviceIsFx) return device.fx[i];
     const k = PARAM_KEYS[i];
     return k === 'table' ? t.params.table / 5 : k === 'filterType' ? t.params.filterType / 2 : t.params[k];
@@ -160,9 +192,10 @@ export default function PushDevice() {
           {PARAM_KEYS.map((k, i) => (
             <Encoder
               key={k}
-              label={deviceIsFx ? `fx ${i + 1}` : k}
+              label={deviceIsRack ? `Macro ${s.macroBank * 8 + i + 1}` : deviceIsFx ? `fx ${i + 1}` : k}
               value={encoderValue(i)}
               onChange={(v) => onEncoder(i, v)}
+              onTouch={() => onEncoderTouch(i)}
             />
           ))}
           <div className="enc-spacer right" />
@@ -171,15 +204,15 @@ export default function PushDevice() {
         {/* ===== upper function row ===== */}
         <div className="row upper-fn">
           <div className="fn-icons">
-            <PushButton icon={<IconDoc />} title="Set / File" onClick={() => s.showMessage('Set browser')} />
+            <PushButton icon={<IconDoc />} title="Sets — view and open saved Sets (§5.1.4)" active={s.setsOpen} onClick={s.toggleSets} />
             <PushButton icon={<IconGear />} title="Setup" onClick={() => s.showMessage('Setup')} />
             <PushButton icon={<IconBulb />} title="Help" onClick={() => s.showMessage('Help: drag knobs, play pads, hit ▶')} />
             <PushButton icon={<IconUser />} title="User" onClick={() => s.showMessage('User mode')} />
           </div>
           <div className="disp-btns">
-            {/* §4.2 — display buttons above the device names */}
+            {/* §4.2/§4.3 — display buttons above the device names (flat: Racks expand) */}
             {Array.from({ length: 8 }, (_, i) => {
-              const d = t.devices[i];
+              const d = flat[i]?.d;
               if (s.pendingDevice) {
                 // choose-position: buttons pick/confirm the insertion slot
                 return (
@@ -199,8 +232,28 @@ export default function PushDevice() {
                 <button
                   key={d ? d.id : `e${i}`}
                   className={`disp-btn ${d && i === t.selectedDevice ? 'lit' : ''}`}
-                  title={d ? `${d.name} — press: select / param tabs · hold + encoder: move · Mute/Delete held: mute/delete` : ''}
-                  onPointerDown={() => { if (d) { moveBase.current = null; s.holdDeviceBtn(i); } }}
+                  title={d ? `${d.name} — press: select / param tabs · hold + encoder: move · ${isRack(d) ? 'hold: chains (§4.3) · ' : ''}Mute/Delete held: mute/delete · Shift+press: Group (§4.3)` : ''}
+                  onPointerDown={() => {
+                    if (!d) return;
+                    moveBase.current = null;
+                    s.holdDeviceBtn(i);
+                    // §4.3 — keep a Rack's button held to access its chains
+                    if (isRack(d) && d.kind !== 'drum_rack' && (d.chains?.length ?? 0) > 0) {
+                      if (chainTimer.current) clearTimeout(chainTimer.current);
+                      chainTimer.current = setTimeout(() => {
+                        const st = usePush.getState();
+                        if (st.heldDeviceBtn === i) {
+                          const tr = st.tracks[st.selected];
+                          if (tr.selectedDevice !== i) {
+                            const tracks = st.tracks.slice();
+                            tracks[st.selected] = { ...tr, selectedDevice: i };
+                            usePush.setState({ tracks });
+                          }
+                          usePush.setState({ chainsOpen: true });
+                        }
+                      }, 450);
+                    }
+                  }}
                   onPointerUp={() => s.holdDeviceBtn(null)}
                   onPointerLeave={() => usePush.getState().heldDeviceBtn === i && s.holdDeviceBtn(null)}
                   onClick={() => d && s.pressDeviceBtn(i)}
@@ -214,8 +267,10 @@ export default function PushDevice() {
             <PushButton icon={<IconClip />} title="Clip" onClick={() => s.showMessage('Clip view')} />
             <PushButton
               icon={<IconSession />}
-              title="Session"
-              active={s.mode === 'session'}
+              title="Session · hold + New: create a new Set (§5.1)"
+              active={s.mode === 'session' || s.sessionHeld}
+              onDown={() => usePush.setState({ sessionHeld: true })}
+              onUp={() => usePush.setState({ sessionHeld: false })}
               onClick={() => usePush.setState({ mode: s.mode === 'session' ? (t.kind === 'drum' ? 'drum' : 'note') : 'session' })}
             />
           </div>
@@ -227,7 +282,19 @@ export default function PushDevice() {
             <Knob title="Master volume" value={s.masterVolume} onChange={(v) => usePush.setState({ masterVolume: v })} />
             <div className="undo-save">
               <PushButton label="Undo" onClick={s.undo} />
-              <PushButton label="Save" onClick={() => { s.showMessage('Set saved'); }} />
+              <PushButton
+                label="Save"
+                title="Save Set (§5.1.1) · Shift+Save: new version (§5.1.2) · Duplicate+Save: new Project (§5.1.3) · hold + device button: save preset (§5.2)"
+                active={s.saveHeld}
+                onDown={() => usePush.setState({ saveHeld: true, saveConsumed: false })}
+                onUp={() => {
+                  const st = usePush.getState();
+                  usePush.setState({ saveHeld: false });
+                  if (st.saveConsumed) return;
+                  st.saveSet(st.shift ? 'version' : st.duplicateHeld ? 'project' : 'save');
+                  if (st.duplicateHeld) usePush.setState({ duplicateConsumed: true });
+                }}
+              />
             </div>
           </div>
           <DisplayScreen />
@@ -243,6 +310,14 @@ export default function PushDevice() {
             <JogWheel
               onTurn={(d) => {
                 const st = usePush.getState();
+                if (st.setsOpen) {
+                  // §5.1.4 — scroll through Sets with the jog wheel
+                  jogAcc.current += d;
+                  const count = st.sets.length;
+                  while (jogAcc.current > 0.12) { usePush.setState({ setsSel: Math.max(0, st.setsSel - 1) }); jogAcc.current -= 0.12; }
+                  while (jogAcc.current < -0.12) { usePush.setState({ setsSel: Math.min(count - 1, st.setsSel + 1) }); jogAcc.current += 0.12; }
+                  return;
+                }
                 if (st.browse || st.swap) {
                   jogAcc.current += d;
                   while (jogAcc.current > 0.12) { st.browseNav('up'); jogAcc.current -= 0.12; }
@@ -255,12 +330,32 @@ export default function PushDevice() {
                   while (jogAcc.current < -0.2) { st.movePending(1); jogAcc.current += 0.2; }
                   return;
                 }
+                if (deviceIsRack && !drumPadDev) {
+                  // §4.3.1.3/4 — jog selects Randomize Macros / Add Variation / variations
+                  const count = 2 + (device?.variations?.length ?? 0);
+                  jogAcc.current += d;
+                  while (jogAcc.current > 0.2) { usePush.setState({ rackJogSel: Math.max(0, st.rackJogSel - 1) }); jogAcc.current -= 0.2; }
+                  while (jogAcc.current < -0.2) { usePush.setState({ rackJogSel: Math.min(count - 1, st.rackJogSel + 1) }); jogAcc.current += 0.2; }
+                  return;
+                }
                 setParamRel('position', d);
               }}
               onClick={() => {
                 const st = usePush.getState();
+                if (st.fileCtx) { st.confirmDeleteFile(); return; } // §5.3 — press = Delete
+                if (st.setsOpen) {
+                  const sv = st.sortedSets()[st.setsSel];
+                  if (sv) st.openSet(sv.id); // §5.1.4 — press the jog wheel to load
+                  return;
+                }
                 if (st.browse || st.swap) st.browseNav('enter');
                 else if (st.pendingDevice) st.confirmPending();
+                else if (deviceIsRack && !drumPadDev) {
+                  // §4.3.1 — press the jog wheel to run the selected Rack option
+                  if (st.rackJogSel === 0) st.randomizeMacros();
+                  else if (st.rackJogSel === 1) st.addVariation();
+                  else st.applyVariation(st.rackJogSel - 2);
+                }
                 else s.showMessage('Load');
               }}
             />
@@ -327,7 +422,11 @@ export default function PushDevice() {
               <PushButton label="Automate" className="automate" active={s.automate} color="#ef4444" onClick={() => usePush.setState({ automate: !s.automate })} />
             </div>
             <div className="lgroup">
-              <PushButton label="New" onClick={s.newClip} />
+              <PushButton
+                label="New"
+                title="New clip · Session held: new Set (§5.1)"
+                onClick={() => (usePush.getState().sessionHeld ? s.newSet() : s.newClip())}
+              />
               <PushButton icon={<IconExpand />} title="Session toggle" onClick={() => usePush.setState({ mode: s.mode === 'session' ? 'note' : 'session' })} />
               <PushButton
                 icon={<span className={`rec-circle ${s.recording ? 'on' : ''}`} />}
@@ -368,11 +467,39 @@ export default function PushDevice() {
           {/* right column */}
           <div className="right-col">
             <div className="dpad">
-              <PushButton icon={<>▲</>} className="d-up" onClick={() => (s.browse || s.swap) ? s.browseNav('up') : usePush.setState({ octave: Math.min(7, s.octave + 1) })} title="Up" />
-              <PushButton icon={<>◀</>} className="d-left" onClick={() => (s.browse || s.swap) ? s.browseNav('left') : s.pendingDevice ? s.movePending(-1) : usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
-              <PushButton icon={<>•</>} className="d-center" onClick={() => (s.browse || s.swap) ? s.browseNav('enter') : s.pendingDevice ? s.confirmPending() : s.showMessage('Enter')} title="Enter" />
-              <PushButton icon={<>▶</>} className="d-right" onClick={() => (s.browse || s.swap) ? s.browseNav('right') : s.pendingDevice ? s.movePending(1) : usePush.setState({ root: (s.root + 1) % 12 })} title="Right" />
-              <PushButton icon={<>▼</>} className="d-down" onClick={() => (s.browse || s.swap) ? s.browseNav('down') : usePush.setState({ octave: Math.max(0, s.octave - 1) })} title="Down" />
+              <PushButton icon={<>▲</>} className="d-up" onClick={() => s.setsOpen ? usePush.setState({ setsSel: Math.max(0, s.setsSel - 1) }) : (s.browse || s.swap) ? s.browseNav('up') : usePush.setState({ octave: Math.min(7, s.octave + 1) })} title="Up" />
+              <PushButton icon={<>◀</>} className="d-left" onClick={() => s.fileCtx ? s.closeFileCtx() : s.setsOpen ? s.toggleSets() : (s.browse || s.swap) ? s.browseNav('left') : s.pendingDevice ? s.movePending(-1) : usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
+              <PushButton
+                icon={<>•</>}
+                className="d-center"
+                onClick={() => {
+                  if (s.fileCtx) { s.confirmDeleteFile(); return; } // §5.3 — center = Delete
+                  if (s.setsOpen) { const sv = s.sortedSets()[s.setsSel]; if (sv) s.openSet(sv.id); return; }
+                  if (s.browse || s.swap) { s.browseNav('enter'); return; }
+                  if (s.pendingDevice) { s.confirmPending(); return; }
+                  s.showMessage('Enter');
+                }}
+                title="Enter"
+              />
+              <PushButton
+                icon={<>▶</>}
+                className="d-right"
+                onClick={() => {
+                  // §5.3 — nudge right on a Set shows its Delete/Rename menu
+                  if (s.setsOpen) {
+                    const sv = s.sortedSets()[s.setsSel];
+                    if (sv) s.openFileCtx('set', sv.id);
+                    return;
+                  }
+                  if (s.browse || s.swap) { s.browseNav('right'); return; }
+                  if (s.pendingDevice) { s.movePending(1); return; }
+                  // §4.3.1.4 — nudge right on a selected variation opens its editing options
+                  if (deviceIsRack && s.rackJogSel >= 2) { usePush.setState({ variationOpts: s.rackJogSel - 2, variationRenaming: false }); return; }
+                  usePush.setState({ root: (s.root + 1) % 12 });
+                }}
+                title="Right"
+              />
+              <PushButton icon={<>▼</>} className="d-down" onClick={() => s.setsOpen ? usePush.setState({ setsSel: Math.min(s.sets.length - 1, s.setsSel + 1) }) : (s.browse || s.swap) ? s.browseNav('down') : usePush.setState({ octave: Math.max(0, s.octave - 1) })} title="Down" />
             </div>
             <div className="rgrid two">
               <PushButton icon={<IconScaleGrid />} label="Scale" className="stack" onClick={() => { const n = (s.scaleIndex + 1) % SCALES.length; usePush.setState({ scaleIndex: n }); s.showMessage(`Scale: ${SCALES[n].name}`); }} />
@@ -382,8 +509,23 @@ export default function PushDevice() {
               <PushButton label="Repeat" active={s.repeat} color="#facc15" onClick={() => usePush.setState({ repeat: !s.repeat })} />
               <PushButton label="Accent" active={s.accent} color="#f87171" onClick={() => usePush.setState({ accent: !s.accent })} />
               <PushButton label={<>Double<br />Loop</>} onClick={s.doubleLoop} />
-              <PushButton label="Duplicate" onClick={s.duplicateClip} />
-              <PushButton label="Convert" onClick={() => s.showMessage('Converted to new track')} />
+              <PushButton
+                label="Duplicate"
+                title="Duplicate clip · hold + Save: save Set as a new Project (§5.1.3)"
+                active={s.duplicateHeld}
+                onDown={() => usePush.setState({ duplicateHeld: true, duplicateConsumed: false })}
+                onUp={() => {
+                  const st = usePush.getState();
+                  usePush.setState({ duplicateHeld: false });
+                  if (!st.duplicateConsumed) st.duplicateClip();
+                }}
+              />
+              <PushButton
+                label="Convert"
+                title="Convert — place the track's devices into a Drum Rack (§4.3)"
+                active={s.convertOpen}
+                onClick={() => (t.devices.length ? usePush.setState({ convertOpen: !s.convertOpen }) : s.showMessage('Nothing to convert'))}
+              />
               <PushButton
                 label="Delete"
                 title="Delete — press: delete clip · hold + device button: delete device (§4.2)"

@@ -26,5 +26,6 @@ Or open `dist/index.html` directly (pre-built).
 - **Repeat + rate column (1/32t-1/4)**, **Accent** (full velocity)
 - **Mute / Solo / Lock / Stop Clip**, **Double Loop, Duplicate, Delete, Undo**
 - Lower display buttons select tracks; track names on screen are clickable too
+- **Racks & Macros (manual §4.3)** — Shift+click device buttons to *Group* devices into Instrument/Effect Racks (or *Ungroup* a rack); **Convert** wraps the track's devices into a Drum Rack; racks show ∷/⠿ icons and expand (▸) to reveal their selected chain (hold a rack's display button for the chain list; expand a Drum Rack for its pad row + per-pad Simpler params). Each rack has 16 macros in two banks (press the selected rack's button to flip ●/●●): tap a parameter encoder → **Map** → touch a macro encoder to assign (multi-mapping + naming rules per manual); tap a mapped macro for **Unmap**/**Edit** (rename, value, min/max, delete map). The jog wheel drives **Randomize Macros**, **Add Variation** and variation recall; nudge ▶ on a variation for Rename/Delete/Overwrite
 
 Click anywhere first — browsers require a user gesture before audio starts.

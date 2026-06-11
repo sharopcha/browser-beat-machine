@@ -1,13 +1,133 @@
 import { create } from 'zustand';
-import type { Clip, Device, DeviceKind, Mode, SynthParams, Track } from '../types';
-import { KITS } from '../types';
-import { nodeAtPath, pathToNames, trailNames, type BNode } from './browseTree';
+import type { Chain, Clip, Device, DeviceKind, Macro, Mode, SynthParams, Track } from '../types';
+import { isRack, KITS, RACK_NAMES, WAVETABLE_LABELS, EFFECT_PARAM_LABELS } from '../types';
+import { nodeAtPath, pathToNames, trailNames, rebuildPacksNode, rebuildUserLibraryNode, type BNode } from './browseTree';
+import {
+  autoSetName, fetchPackIndex, filesFor, haveIndex, loadPackStates, loadPresets, loadSets,
+  packDef, packSizeLabel, packUrls, persistPackStates, persistPresets, persistSets,
+  presetAutoName, uid,
+  type PackState, type SavedSet, type SetData, type UserPreset,
+} from './library';
 
 let nextDeviceId = 1;
 export const mkDevice = (name: string, kind: DeviceKind, preset?: string): Device => ({
   id: nextDeviceId++, name, kind, muted: false, preset,
   fx: [0.25, 0.5, 0.5, 0.5, 0.3, 0.7, 0.4, 0.5],
+  ...(kind.endsWith('_rack') ? { macros: mkMacros(), selectedChain: 0, variations: [], chains: kind === 'drum_rack' ? mkDrumChains() : [] } : {}),
 });
+
+/** 16 empty macros — §4.3.1. */
+export const mkMacros = (): Macro[] =>
+  Array.from({ length: 16 }, () => ({ name: null, value: 0, min: 0, max: 1, mappings: [] }));
+
+/** Default Drum-Rack pad chains (each pad = one Simpler) — §4.3. */
+const mkDrumChains = (): Chain[] =>
+  ['kikm', 'twck', 'pop', 'clp lo', 'clp', 'rppl'].map((n) => ({
+    name: n, devices: [mkDevice('Simpler', 'instrument', n)],
+  }));
+
+/* ===== §4.3 flattened device list (Racks expand into their selected chain) ===== */
+
+export interface FlatEntry {
+  d: Device;
+  parent: Device | null; // the Rack this device sits in (null = top level)
+  pos: number;           // index within its container (track.devices or chain.devices)
+}
+
+export function flatDevices(t: Track, expanded: number[]): FlatEntry[] {
+  const out: FlatEntry[] = [];
+  t.devices.forEach((d, i) => {
+    out.push({ d, parent: null, pos: i });
+    if (isRack(d) && d.kind !== 'drum_rack' && expanded.includes(d.id)) {
+      const c = d.chains?.[d.selectedChain ?? 0];
+      c?.devices.forEach((cd, j) => out.push({ d: cd, parent: d, pos: j }));
+    }
+  });
+  return out;
+}
+
+/** Immutably apply `fn` to the device at flat index `i` (return null to delete). */
+function updateFlat(t: Track, expanded: number[], i: number, fn: (d: Device) => Device | null): Track {
+  const e = flatDevices(t, expanded)[i];
+  if (!e) return t;
+  const next = { ...t, devices: t.devices.slice() };
+  if (!e.parent) {
+    const r = fn(next.devices[e.pos]);
+    if (r === null) next.devices.splice(e.pos, 1);
+    else next.devices[e.pos] = r;
+  } else {
+    const ri = next.devices.findIndex((d) => d.id === e.parent!.id);
+    const rack = { ...next.devices[ri] };
+    const chains = (rack.chains ?? []).slice();
+    const ci = rack.selectedChain ?? 0;
+    const chain = { ...chains[ci], devices: chains[ci].devices.slice() };
+    const r = fn(chain.devices[e.pos]);
+    if (r === null) chain.devices.splice(e.pos, 1);
+    else chain.devices[e.pos] = r;
+    chains[ci] = chain;
+    rack.chains = chains;
+    next.devices[ri] = rack;
+  }
+  return next;
+}
+
+/** Immutably replace the device with `id` anywhere in the track (top level or inside Rack chains). */
+function updateDeviceById(t: Track, id: number, fn: (d: Device) => Device): Track {
+  const devices = t.devices.map((d) => {
+    if (d.id === id) return fn(d);
+    if (isRack(d) && d.chains?.some((c) => c.devices.some((cd) => cd.id === id))) {
+      return {
+        ...d,
+        chains: d.chains.map((c) => ({
+          ...c,
+          devices: c.devices.map((cd) => (cd.id === id ? fn(cd) : cd)),
+        })),
+      };
+    }
+    return d;
+  });
+  return { ...t, devices };
+}
+
+const PKEYS: (keyof SynthParams)[] = ['oscMix', 'table', 'position', 'filterType', 'freq', 'res', 'modTime', 'modAmt'];
+
+/** Apply a macro mapping at scaled value `v` (0..1) — §4.3.1. */
+function applyMapping(t: Track, m: { deviceId: number; device: string; slot: number }, v: number): Track {
+  // The track's main instrument drives the actual synth params.
+  const target = flatAll(t).find((d) => d.id === m.deviceId);
+  if (!target) return t;
+  if (target.kind === 'instrument' && target.name !== 'Simpler') {
+    const key = PKEYS[m.slot];
+    const val = key === 'table' ? Math.round(v * 5) : key === 'filterType' ? Math.round(v * 2) : v;
+    return { ...t, params: { ...t.params, [key]: val } };
+  }
+  return updateDeviceById(t, m.deviceId, (d) => {
+    const fx = d.fx.slice();
+    fx[m.slot] = v;
+    return { ...d, fx };
+  });
+}
+
+/** Every device in the track, including those nested in Rack chains. */
+export function flatAll(t: Track): Device[] {
+  const out: Device[] = [];
+  const walk = (ds: Device[]) => ds.forEach((d) => { out.push(d); d.chains?.forEach((c) => walk(c.devices)); });
+  walk(t.devices);
+  return out;
+}
+
+/** Encoder labels for a device's main page. */
+export function paramLabels(d: Device): string[] {
+  if (d.kind === 'instrument') return d.name === 'Simpler' ? ['Zoom', 'Start', 'End', 'Fade In', 'Fade Out', 'Transpose', 'Gain', 'Mode'] : WAVETABLE_LABELS;
+  return EFFECT_PARAM_LABELS[d.name] ?? ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'];
+}
+
+/** Display name for a macro — §4.3.1.1 naming rules. */
+export function macroName(m: Macro, i: number): string {
+  if (m.name) return m.name;
+  if (m.mappings.length === 1) return m.mappings[0].param;
+  return `Macro ${i + 1}`;
+}
 
 /** Valid insert positions for a new device in a chain — §4.2:
  *  MIDI effects go before the instrument, audio effects after. */
@@ -47,7 +167,11 @@ const mkTrack = (name: string, color: string, kind: Track['kind'], params: Parti
   groupId: null,
 });
 
-const initTracks: Track[] = [
+const mkInitTracks = (demos = true): Track[] => initTracksTemplate().map((t) => (
+  demos ? t : { ...t, clips: Array.from({ length: 8 }, emptyClip), playingClip: -1 }
+));
+
+const initTracksTemplate = (): Track[] => [
   mkTrack('808s', '#f5f5f0', 'drum', {}, demo([
     ...kickFour(36), [4, 42, 0.5], [12, 42, 0.5], [20, 42, 0.5], [28, 42, 0.6],
     [8, 38, 0.9], [24, 38, 0.9], [30, 39, 0.7],
@@ -69,6 +193,14 @@ const initTracks: Track[] = [
     [18, 42, 0.4], [22, 42, 0.4], [26, 42, 0.4], [30, 46, 0.5],
   ])),
 ];
+
+const initTracks: Track[] = mkInitTracks(true);
+
+/** §5.1 — what a saved Set snapshots. */
+const snapshotSet = (s: PushState): SetData => JSON.parse(JSON.stringify({
+  tracks: s.tracks, bpm: s.bpm, swing: s.swing, sampleKit: s.sampleKit, activePack: s.activePack,
+  scaleIndex: s.scaleIndex, root: s.root, octave: s.octave, layout: s.layout, selected: s.selected,
+})) as SetData;
 
 export interface PushState {
   tracks: Track[];
@@ -123,6 +255,45 @@ export interface PushState {
   renaming: boolean;
   groupSel: number[];           // Shift-selected tracks for grouping
 
+  /* ===== §4.3 Working with Racks ===== */
+  deviceSel: number[];          // Shift-selected flat device indices → Group/Ungroup screen
+  expandedRacks: number[];      // ids of unfolded Instrument/Effect Racks
+  chainsOpen: boolean;          // held rack button → chain row in the lower display
+  drumPadsOpen: boolean;        // expanded Drum Rack pad row
+  drumChainSel: number | null;  // selected pad chain (params shown for its device)
+  convertOpen: boolean;         // Convert button screen
+  /* §4.3.1 Macros */
+  touchedEnc: number | null;    // last tapped encoder column → Map/Unmap/Edit options
+  macroMap: boolean;            // Macro Map mode
+  macroSource: { deviceId: number; device: string; slot: number; param: string } | null;
+  macroBank: 0 | 1;             // ● / ●● parameter bank
+  macroEdit: number | null;     // §4.3.1.2 — macro index open in the Edit screen
+  macroRenaming: boolean;
+  rackJogSel: number;           // jog selection: 0 Randomize · 1 Add Variation · 2+ variations
+  variationOpts: number | null; // §4.3.1.4 — variation with Rename/Delete/Overwrite open
+  variationRenaming: boolean;
+
+  /* ===== §5 Managing Sets, Projects, Presets, and Packs ===== */
+  sets: SavedSet[];             // §5.1 — Set Library (persisted)
+  setsOpen: boolean;            // Sets button screen
+  setsSel: number;              // highlighted Set in the list
+  setSortBy: 'date' | 'name';   // §5.1.5 — third-encoder sort field
+  setSortAsc: boolean;
+  currentSetId: string | null;  // open Set (null = unsaved new Set)
+  currentSetName: string;
+  dirty: boolean;               // unsaved changes (red dot)
+  userPresets: UserPreset[];    // §5.2 — User Library (persisted)
+  packStates: Record<string, PackState>; // §5.4 (persisted: installed only)
+  activePack: string | null;    // installed pack driving the drum pads
+  fileCtx: { kind: 'set' | 'preset' | 'pack'; id: string } | null; // §5.3 context menu
+  fileMode: 'menu' | 'confirm' | 'rename';
+  saveHeld: boolean;            // §5.2 — hold Save + device button saves a preset
+  saveConsumed: boolean;
+  duplicateHeld: boolean;       // §5.1.3 — hold Duplicate + Save = new Project
+  duplicateConsumed: boolean;
+  sessionHeld: boolean;         // §5.1 — hold Session + New = new Set
+  browseRev: number;            // bump to re-render after dynamic tree rebuilds
+
   set: (p: Partial<PushState>) => void;
   setParam: (key: keyof SynthParams, value: number) => void;
   selectTrack: (i: number) => void;
@@ -148,6 +319,26 @@ export interface PushState {
   freezeTrack: () => void;
   bounceTrack: () => void;
   setTrackColor: (c: string) => void;
+  /* §4.3 actions */
+  toggleDeviceSel: (i: number) => void;
+  groupDevices: () => void;
+  ungroupDevice: () => void;
+  convertToDrumRack: () => void;
+  toggleRackExpand: (i: number) => void;
+  selectChain: (ci: number) => void;
+  selectDrumChain: (ci: number) => void;
+  /* §4.3.1 macro actions */
+  setMacro: (idx: number, v: number) => void;
+  startMacroMap: () => void;
+  mapToMacro: (idx: number) => void;
+  unmapMacro: (idx: number) => void;
+  renameMacro: (name: string) => void;
+  setMacroRange: (which: 'min' | 'max' | 'value', v: number) => void;
+  deleteMacroMap: () => void;
+  randomizeMacros: () => void;
+  addVariation: () => void;
+  applyVariation: (i: number) => void;
+  variationAction: (action: 'rename' | 'delete' | 'overwrite', name?: string) => void;
   toggleStep: (trackIdx: number, note: number, step: number, vel?: number) => void;
   recordNote: (note: number, vel: number) => void;
   launchClip: (t: number, scene: number) => void;
@@ -163,6 +354,23 @@ export interface PushState {
   showMessage: (m: string) => void;
   toggleBrowse: () => void;
   browseNav: (dir: 'up' | 'down' | 'left' | 'right' | 'enter') => void;
+
+  /* §5 actions */
+  toggleSets: () => void;
+  sortedSets: () => SavedSet[];
+  newSet: () => void;
+  saveSet: (mode: 'save' | 'version' | 'project') => void; // §5.1.1/.2/.3
+  openSet: (id: string) => void;                           // §5.1.4
+  savePreset: (flatIdx: number) => void;                   // §5.2
+  loadUserPreset: (id: string) => void;
+  openFileCtx: (kind: 'set' | 'preset' | 'pack', id: string) => void; // §5.3
+  closeFileCtx: () => void;
+  confirmDeleteFile: () => void;
+  renameFile: (name: string) => void;
+  refreshBrowseTree: () => void;
+  packPress: (id: string) => void;                         // §5.4.1 download/pause/install
+  packDelete: (id: string) => void;                        // §5.4.2 delete download / uninstall
+  activatePack: (id: string) => void;
 }
 
 let msgTimer: ReturnType<typeof setTimeout> | null = null;
@@ -219,6 +427,42 @@ export const usePush = create<PushState>((set, get) => ({
   renaming: false,
   groupSel: [],
 
+  deviceSel: [],
+  expandedRacks: [],
+  chainsOpen: false,
+  drumPadsOpen: false,
+  drumChainSel: null,
+  convertOpen: false,
+  touchedEnc: null,
+  macroMap: false,
+  macroSource: null,
+  macroBank: 0,
+  macroEdit: null,
+  macroRenaming: false,
+  rackJogSel: 0,
+  variationOpts: null,
+  variationRenaming: false,
+
+  sets: loadSets(),
+  setsOpen: false,
+  setsSel: 0,
+  setSortBy: 'date',
+  setSortAsc: false,
+  currentSetId: null,
+  currentSetName: 'Empty Set',
+  dirty: false,
+  userPresets: loadPresets(),
+  packStates: loadPackStates(),
+  activePack: null,
+  fileCtx: null,
+  fileMode: 'menu',
+  saveHeld: false,
+  saveConsumed: false,
+  duplicateHeld: false,
+  duplicateConsumed: false,
+  sessionHeld: false,
+  browseRev: 0,
+
   set: (p) => set(p),
 
   setParam: (key, value) =>
@@ -243,6 +487,9 @@ export const usePush = create<PushState>((set, get) => ({
       swap: false,
       trackOptions: null,
       renaming: false,
+      deviceSel: [], chainsOpen: false, drumPadsOpen: false, drumChainSel: null, convertOpen: false,
+      touchedEnc: null, macroMap: false, macroSource: null, macroBank: 0, macroEdit: null,
+      macroRenaming: false, rackJogSel: 0, variationOpts: null, variationRenaming: false,
     })),
 
   toggleMute: () =>
@@ -334,6 +581,7 @@ export const usePush = create<PushState>((set, get) => ({
   pushUndo: () =>
     set((s) => ({
       undoStack: [...s.undoStack.slice(-19), { tracks: s.tracks }],
+      dirty: true, // §5.1 — edits mark the open Set as unsaved (red dot)
     })),
 
   undo: () =>
@@ -429,7 +677,14 @@ export const usePush = create<PushState>((set, get) => ({
     msgTimer = setTimeout(() => set({ message: null }), 1800);
   },
 
-  toggleBrowse: () => set((s) => ({ browse: !s.browse, swap: false, browsePath: [], browseSel: 0, pendingDevice: null })),
+  toggleBrowse: () => {
+    get().refreshBrowseTree();
+    set((s) => ({ browse: !s.browse, swap: false, browsePath: [], browseSel: 0, pendingDevice: null, setsOpen: false, fileCtx: null }));
+    // §5.4 — lazily fetch the free pack index (Dirt-Samples strudel.json)
+    if (get().browse && !haveIndex()) {
+      fetchPackIndex().then(() => get().refreshBrowseTree()).catch(() => get().showMessage('Packs unavailable — check connection'));
+    }
+  },
 
   browseNav: (dir) => {
     const s = get();
@@ -447,6 +702,14 @@ export const usePush = create<PushState>((set, get) => ({
     } else { // right or enter
       const n = items[sel];
       if (!n) return;
+      // §5.3 — nudge right on user content opens its Delete/Rename context menu
+      if (dir === 'right' && n.id) {
+        if (n.nodeKind === 'user-preset') { get().openFileCtx('preset', n.id); return; }
+        const ps = s.packStates[n.id];
+        if ((n.nodeKind === 'pack' || n.nodeKind === 'pack-installed') && ps && ps.status !== 'available' && ps.status !== 'downloading') {
+          get().openFileCtx('pack', n.id); return;
+        }
+      }
       if (n.children?.length) set({ browsePath: [...s.browsePath, sel], browseSel: 0 });
       else if (dir === 'enter') {
         if (s.swap) get().swapLoad();
@@ -457,20 +720,29 @@ export const usePush = create<PushState>((set, get) => ({
 
   /* ===== §4.2 Working with Devices and Tracks ===== */
 
-  // Press the display button above a device's name.
+  // Press the display button above a device's name (flat index — Racks expand, §4.3).
   pressDeviceBtn: (i) => {
     const s = get();
     const t = s.tracks[s.selected];
-    if (i >= t.devices.length) return;
+    const flat = flatDevices(t, s.expandedRacks);
+    const e = flat[i];
+    if (!e) return;
+    if (s.shift) { get().toggleDeviceSel(i); return; } // §4.3 — select devices to Group/Ungroup
+    if (s.saveHeld) { get().savePreset(i); set({ saveConsumed: true }); return; } // §5.2
     if (s.deleteHeld) { get().deleteDevice(i); set({ deleteConsumed: true }); return; }
     if (s.muteHeld) { get().toggleDeviceMute(i); set({ muteConsumed: true }); return; }
     if (s.swap) { set({ swap: false, browsePath: [], browseSel: 0 }); return; } // exit Hot-Swap
     if (i === t.selectedDevice) {
-      set({ deviceTabsOpen: !s.deviceTabsOpen, deviceTab: 0 }); // show parameter tabs
+      if (isRack(e.d)) {
+        // §4.3.1 — Rack display buttons toggle parameter banks (● / ●●)
+        set({ macroBank: s.macroBank === 0 ? 1 : 0, touchedEnc: null });
+      } else {
+        set({ deviceTabsOpen: !s.deviceTabsOpen, deviceTab: 0 }); // show parameter tabs
+      }
     } else {
       const tracks = s.tracks.slice();
       tracks[s.selected] = { ...t, selectedDevice: i };
-      set({ tracks, deviceTabsOpen: false, deviceTab: 0 });
+      set({ tracks, deviceTabsOpen: false, deviceTab: 0, macroBank: 0, touchedEnc: null, drumPadsOpen: false, drumChainSel: null, rackJogSel: 0, variationOpts: null });
     }
   },
 
@@ -479,13 +751,11 @@ export const usePush = create<PushState>((set, get) => ({
   toggleDeviceMute: (i) =>
     set((s) => {
       const tracks = s.tracks.slice();
-      const t = { ...tracks[s.selected] };
-      const d = t.devices[i];
-      if (!d) return {};
-      t.devices = t.devices.slice();
-      t.devices[i] = { ...d, muted: !d.muted };
-      tracks[s.selected] = t;
-      get().showMessage(`${d.name} ${d.muted ? 'unmuted' : 'muted'}`);
+      const t = tracks[s.selected];
+      const e = flatDevices(t, s.expandedRacks)[i];
+      if (!e) return {};
+      tracks[s.selected] = updateFlat(t, s.expandedRacks, i, (d) => ({ ...d, muted: !d.muted }));
+      get().showMessage(`${e.d.name} ${e.d.muted ? 'unmuted' : 'muted'}`);
       return { tracks };
     }),
 
@@ -493,13 +763,13 @@ export const usePush = create<PushState>((set, get) => ({
     get().pushUndo();
     set((s) => {
       const tracks = s.tracks.slice();
-      const t = { ...tracks[s.selected] };
-      const d = t.devices[i];
-      if (!d) return {};
-      t.devices = t.devices.filter((_, j) => j !== i);
-      t.selectedDevice = Math.max(0, Math.min(t.selectedDevice, t.devices.length - 1));
-      tracks[s.selected] = t;
-      get().showMessage(`${d.name} deleted`);
+      const t = tracks[s.selected];
+      const e = flatDevices(t, s.expandedRacks)[i];
+      if (!e) return {};
+      const nt = updateFlat(t, s.expandedRacks, i, () => null);
+      const len = flatDevices(nt, s.expandedRacks).length;
+      tracks[s.selected] = { ...nt, selectedDevice: Math.max(0, Math.min(nt.selectedDevice, len - 1)) };
+      get().showMessage(`${e.d.name} deleted`);
       return { tracks, deviceTabsOpen: false };
     });
   },
@@ -509,42 +779,65 @@ export const usePush = create<PushState>((set, get) => ({
     set((s) => {
       const tracks = s.tracks.slice();
       const t = { ...tracks[s.selected] };
-      const d = t.devices[i];
-      if (!d || (d.kind !== 'audio_effect' && d.kind !== 'midi_effect')) return {};
-      const j = i + dir;
-      const [lo, hi] = insertRange(t.devices.filter((_, k) => k !== i), d.kind);
+      const e = flatDevices(t, s.expandedRacks)[i];
+      if (!e || e.parent || (e.d.kind !== 'audio_effect' && e.d.kind !== 'midi_effect')) return {};
+      const pos = e.pos;
+      const d = t.devices[pos];
+      const j = pos + dir;
+      const [lo, hi] = insertRange(t.devices.filter((_, k) => k !== pos), d.kind);
       const target = Math.max(lo, Math.min(hi, j));
-      if (target === i || j < 0 || j >= t.devices.length) return {};
+      if (target === pos || j < 0 || j >= t.devices.length) return {};
       const devs = t.devices.slice();
-      devs.splice(i, 1);
+      devs.splice(pos, 1);
       devs.splice(target, 0, d);
       t.devices = devs;
-      if (t.selectedDevice === i) t.selectedDevice = target;
+      const newFlat = flatDevices(t, s.expandedRacks).findIndex((f) => f.d.id === d.id);
+      if (t.selectedDevice === i) t.selectedDevice = newFlat;
       tracks[s.selected] = t;
-      return { tracks, heldDeviceBtn: target };
+      return { tracks, heldDeviceBtn: newFlat };
     }),
 
   setDeviceParam: (slot, value) =>
     set((s) => {
       const tracks = s.tracks.slice();
-      const t = { ...tracks[s.selected] };
-      const i = t.selectedDevice;
-      const d = t.devices[i];
-      if (!d) return {};
-      t.devices = t.devices.slice();
-      const fx = d.fx.slice();
-      fx[slot] = Math.min(1, Math.max(0, value));
-      t.devices[i] = { ...d, fx };
-      tracks[s.selected] = t;
+      const t = tracks[s.selected];
+      // expanded Drum Rack with a pad selected → edit the pad's device (§4.3)
+      const sel = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+      if (sel && sel.d.kind === 'drum_rack' && s.drumChainSel != null) {
+        const nt = { ...t, devices: t.devices.slice() };
+        const ri = nt.devices.findIndex((d) => d.id === sel.d.id);
+        const rack = { ...nt.devices[ri], chains: (nt.devices[ri].chains ?? []).slice() };
+        const chain = { ...rack.chains![s.drumChainSel], devices: rack.chains![s.drumChainSel].devices.slice() };
+        const pd = chain.devices[0];
+        if (!pd) return {};
+        const fx = pd.fx.slice();
+        fx[slot] = Math.min(1, Math.max(0, value));
+        chain.devices[0] = { ...pd, fx };
+        rack.chains![s.drumChainSel] = chain;
+        nt.devices[ri] = rack;
+        tracks[s.selected] = nt;
+        return { tracks };
+      }
+      if (!sel) return {};
+      tracks[s.selected] = updateFlat(t, s.expandedRacks, t.selectedDevice, (d) => {
+        const fx = d.fx.slice();
+        fx[slot] = Math.min(1, Math.max(0, value));
+        return { ...d, fx };
+      });
       return { tracks };
     }),
 
-  // Load a leaf picked in Browse Mode (manual §4.1/§4.2).
+  // Load a leaf picked in Browse Mode (manual §4.1/§4.2; §5 nodes first).
   loadBrowseItem: (node, path) => {
     const s = get();
     const names = trailNames(path);
     const t = s.tracks[s.selected];
     const close = { browse: false as const, browsePath: [], browseSel: 0 };
+
+    /* ===== §5 dynamic nodes ===== */
+    if (node.nodeKind === 'pack' && node.id) { get().packPress(node.id); return; }       // §5.4.1
+    if (node.nodeKind === 'pack-sample' && node.id) { get().activatePack(node.id); return; }
+    if (node.nodeKind === 'user-preset' && node.id) { get().loadUserPreset(node.id); return; } // §5.2
 
     const isAudioFx = names.includes('Audio Effects');
     const isMidiFx = names.includes('MIDI Effects');
@@ -560,7 +853,7 @@ export const usePush = create<PushState>((set, get) => ({
     if (names.includes('Drums')) {
       const ki = KITS.findIndex((k) => k.name === node.name);
       if (ki >= 0 && t.kind === 'drum') {
-        set({ ...close, sampleKit: ki });
+        set({ ...close, sampleKit: ki, activePack: null });
         void import('../audio/engine').then((m) => m.engine.loadKit(ki)); // avoid circular import
         get().showMessage(`Loaded ${node.name}`);
         return;
@@ -618,7 +911,7 @@ export const usePush = create<PushState>((set, get) => ({
     const s = get();
     if (s.swap) { set({ swap: false, browsePath: [], browseSel: 0 }); return; }
     const t = s.tracks[s.selected];
-    const d = t.devices[t.selectedDevice];
+    const d = flatDevices(t, s.expandedRacks)[t.selectedDevice]?.d;
     // Open the browser at the category the device came from.
     let path: number[];
     if (!d) path = [];
@@ -645,22 +938,22 @@ export const usePush = create<PushState>((set, get) => ({
     if (n.children?.length) { set({ browsePath: [...s.browsePath, sel], browseSel: 0 }); return; }
     set((st) => {
       const tracks = st.tracks.slice();
-      const t = { ...tracks[st.selected] };
-      const i = t.selectedDevice;
-      const d = t.devices[i];
-      if (!d) return {};
-      t.devices = t.devices.slice();
+      const t = tracks[st.selected];
+      const e = flatDevices(t, st.expandedRacks)[t.selectedDevice];
+      if (!e) return {};
       const isDrift = trailNames(st.browsePath).includes('Drift');
-      t.devices[i] = { ...d, name: isDrift ? 'Drift' : d.kind === 'audio_effect' || d.kind === 'midi_effect' ? n.name : d.name, preset: n.name };
-      tracks[st.selected] = t;
+      tracks[st.selected] = updateFlat(t, st.expandedRacks, t.selectedDevice, (d) => ({
+        ...d, name: isDrift ? 'Drift' : d.kind === 'audio_effect' || d.kind === 'midi_effect' ? n.name : d.name, preset: n.name,
+      }));
       return { tracks, browseSel: sel };
     });
     // hot-swapping a Drum Rack kit also loads the samples
-    const d = get().tracks[get().selected].devices[get().tracks[get().selected].selectedDevice];
+    const stNow = get();
+    const d = flatDevices(stNow.tracks[stNow.selected], stNow.expandedRacks)[stNow.tracks[stNow.selected].selectedDevice]?.d;
     if (d?.kind === 'drum_rack') {
       const ki = KITS.findIndex((k) => k.name === n.name);
       if (ki >= 0) {
-        set({ sampleKit: ki });
+        set({ sampleKit: ki, activePack: null });
         void import('../audio/engine').then((m) => m.engine.loadKit(ki));
       }
     }
@@ -757,4 +1050,564 @@ export const usePush = create<PushState>((set, get) => ({
       return { tracks };
     });
   },
+
+  /* ===== §4.3 Working with Racks ===== */
+
+  // Shift + upper display button — select devices for Group/Ungroup.
+  toggleDeviceSel: (i) =>
+    set((s) => ({
+      deviceSel: s.deviceSel.includes(i) ? s.deviceSel.filter((x) => x !== i) : [...s.deviceSel, i].sort((a, b) => a - b),
+    })),
+
+  // §4.3 — group the Shift-selected devices into an Instrument/Effect Rack.
+  groupDevices: () => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const flat = flatDevices(t, s.expandedRacks);
+    // only top-level devices can be grouped here
+    const entries = s.deviceSel.map((i) => flat[i]).filter((e) => e && !e.parent);
+    if (!entries.length) return;
+    get().pushUndo();
+    const members = entries.map((e) => e.d);
+    const kind: DeviceKind = members.some((d) => d.kind === 'instrument' || isRack(d))
+      ? 'instrument_rack'
+      : members.every((d) => d.kind === 'midi_effect') ? 'midi_effect_rack' : 'audio_effect_rack';
+    const rack = mkDevice(RACK_NAMES[kind]!, kind);
+    rack.chains = [{ name: 'Chain 1', devices: members }];
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const tr = { ...tracks[st.selected] };
+      const at = Math.min(...entries.map((e) => e.pos));
+      tr.devices = tr.devices.filter((d) => !members.includes(d));
+      tr.devices = [...tr.devices.slice(0, at), rack, ...tr.devices.slice(at)];
+      tr.selectedDevice = flatDevices(tr, st.expandedRacks).findIndex((f) => f.d.id === rack.id);
+      tracks[st.selected] = tr;
+      return { tracks, deviceSel: [], deviceTabsOpen: false };
+    });
+    get().showMessage(`Grouped into ${rack.name}`);
+  },
+
+  // §4.3 — Ungroup removes the Rack and splices its devices back in place.
+  ungroupDevice: () => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const flat = flatDevices(t, s.expandedRacks);
+    const e = s.deviceSel.length === 1 ? flat[s.deviceSel[0]] : flat[t.selectedDevice];
+    if (!e || !isRack(e.d) || e.parent) { get().showMessage('Select a Rack to ungroup'); return; }
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const tr = { ...tracks[st.selected] };
+      const inner = (e.d.chains ?? []).flatMap((c) => c.devices);
+      tr.devices = tr.devices.flatMap((d) => (d.id === e.d.id ? inner : [d]));
+      tr.selectedDevice = Math.max(0, Math.min(tr.selectedDevice, flatDevices(tr, st.expandedRacks).length - 1));
+      tracks[st.selected] = tr;
+      return { tracks, deviceSel: [], expandedRacks: st.expandedRacks.filter((id) => id !== e.d.id) };
+    });
+    get().showMessage('Ungrouped');
+  },
+
+  // §4.3 — Convert button: place all of the track's devices into a Drum Rack.
+  convertToDrumRack: () => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    if (!t.devices.length) return;
+    get().pushUndo();
+    const rack = mkDevice('Drum Rack', 'drum_rack');
+    const src = flatDevices(t, s.expandedRacks)[t.selectedDevice]?.d ?? t.devices[0];
+    rack.chains = [{ name: src.preset ?? src.name, devices: t.devices }];
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.selected] = { ...tracks[st.selected], devices: [rack], selectedDevice: 0 };
+      return { tracks, convertOpen: false, deviceTabsOpen: false, expandedRacks: [] };
+    });
+    get().showMessage(`Converted to Drum Rack`);
+  },
+
+  // §4.3 — expand/fold a Rack (upper display button → selected chain's devices appear).
+  toggleRackExpand: (i) => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[i];
+    if (!e || !isRack(e.d)) return;
+    if (e.d.kind === 'drum_rack') { set({ drumPadsOpen: !s.drumPadsOpen, drumChainSel: null }); return; }
+    const open = s.expandedRacks.includes(e.d.id);
+    set({ expandedRacks: open ? s.expandedRacks.filter((id) => id !== e.d.id) : [...s.expandedRacks, e.d.id] });
+  },
+
+  // §4.3 — pick a chain from the held-Rack chain list.
+  selectChain: (ci) =>
+    set((s) => {
+      const t = s.tracks[s.selected];
+      const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+      if (!e || !isRack(e.d)) return {};
+      const tracks = s.tracks.slice();
+      tracks[s.selected] = updateDeviceById(t, e.d.id, (d) => ({ ...d, selectedChain: ci }));
+      return { tracks, chainsOpen: false };
+    }),
+
+  // §4.3 — press a Drum-Rack pad's lower display button to access its parameters.
+  selectDrumChain: (ci) => set((s) => ({ drumChainSel: s.drumChainSel === ci ? null : ci })),
+
+  /* ===== §4.3.1 Using Macros ===== */
+
+  // Turn a macro encoder — drives every mapped parameter through its Min/Max range.
+  setMacro: (idx, v) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      let t = tracks[s.selected];
+      const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+      if (!e || !isRack(e.d) || !e.d.macros) return {};
+      const m = e.d.macros[idx];
+      if (!m) return {};
+      const val = Math.min(1, Math.max(0, v));
+      t = updateDeviceById(t, e.d.id, (d) => {
+        const macros = d.macros!.slice();
+        macros[idx] = { ...m, value: val };
+        return { ...d, macros };
+      });
+      for (const map of m.mappings) t = applyMapping(t, map, m.min + val * (m.max - m.min));
+      tracks[s.selected] = t;
+      return { tracks };
+    }),
+
+  // §4.3.1.1 — tap a parameter encoder, then press Map to enter Macro Map mode.
+  startMacroMap: () => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    if (!e || s.touchedEnc == null || isRack(e.d)) return;
+    const labels = paramLabels(e.d);
+    const param = labels[s.touchedEnc];
+    if (!param || param === '—') return;
+    set({
+      macroMap: true,
+      macroSource: { deviceId: e.d.id, device: e.d.name, slot: s.touchedEnc, param },
+      macroBank: 0,
+      touchedEnc: null,
+    });
+  },
+
+  // Touch an encoder in Macro Map mode — assign the parameter to that macro.
+  mapToMacro: (idx) => {
+    const s = get();
+    if (!s.macroMap || !s.macroSource) return;
+    const t = s.tracks[s.selected];
+    // find the Rack enclosing the source device (top-level Rack on the track)
+    const rack = t.devices.find((d) => isRack(d) && (d.id === s.macroSource!.deviceId || d.chains?.some((c) => c.devices.some((cd) => cd.id === s.macroSource!.deviceId))))
+      ?? t.devices.find(isRack);
+    if (!rack?.macros) { get().showMessage('No Rack to map into'); return; }
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.selected] = updateDeviceById(tracks[st.selected], rack.id, (d) => {
+        const macros = d.macros!.slice();
+        const m = macros[idx];
+        if (m.mappings.some((x) => x.deviceId === st.macroSource!.deviceId && x.slot === st.macroSource!.slot)) return d;
+        macros[idx] = { ...m, mappings: [...m.mappings, { ...st.macroSource! }] };
+        return { ...d, macros };
+      });
+      return { tracks };
+    });
+    get().showMessage(`${s.macroSource.param} → Macro ${idx + 1}`);
+  },
+
+  // §4.3.1 — Unmap: remove all assignments from a macro in the Device View.
+  unmapMacro: (idx) => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    if (!e || !isRack(e.d) || !e.d.macros?.[idx]?.mappings.length) return;
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.selected] = updateDeviceById(tracks[st.selected], e.d.id, (d) => {
+        const macros = d.macros!.slice();
+        macros[idx] = { ...macros[idx], mappings: [], name: null };
+        return { ...d, macros };
+      });
+      return { tracks, touchedEnc: null };
+    });
+    get().showMessage('Macro unmapped');
+  },
+
+  // §4.3.1.2 — Rename in the Edit screen.
+  renameMacro: (name) => {
+    const s = get();
+    if (s.macroEdit == null) return;
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    if (!e || !isRack(e.d)) return;
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.selected] = updateDeviceById(tracks[st.selected], e.d.id, (d) => {
+        const macros = d.macros!.slice();
+        macros[st.macroEdit!] = { ...macros[st.macroEdit!], name: name.trim() || null };
+        return { ...d, macros };
+      });
+      return { tracks, macroRenaming: false };
+    });
+  },
+
+  // §4.3.1.2 — adjust the selected macro's Value / Min / Max from the Edit screen.
+  setMacroRange: (which, v) => {
+    const s = get();
+    if (s.macroEdit == null) return;
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    if (!e || !isRack(e.d)) return;
+    if (which === 'value') { get().setMacro(s.macroEdit, v); return; }
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.selected] = updateDeviceById(tracks[st.selected], e.d.id, (d) => {
+        const macros = d.macros!.slice();
+        const m = { ...macros[st.macroEdit!] };
+        if (which === 'min') m.min = Math.min(Math.max(0, v), m.max);
+        else m.max = Math.max(Math.min(1, v), m.min);
+        macros[st.macroEdit!] = m;
+        return { ...d, macros };
+      });
+      return { tracks };
+    });
+  },
+
+  // §4.3.1.2 — Delete Map for the selected macro.
+  deleteMacroMap: () => {
+    const s = get();
+    if (s.macroEdit == null) return;
+    get().unmapMacro(s.macroEdit);
+  },
+
+  // §4.3.1.3 — Randomize Macros (jog wheel option); Undo reverts.
+  randomizeMacros: () => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    if (!e || !isRack(e.d) || !e.d.macros) return;
+    get().pushUndo();
+    e.d.macros.forEach((m, i) => { if (m.mappings.length) get().setMacro(i, Math.random()); });
+    get().showMessage('Macros randomized');
+  },
+
+  // §4.3.1.4 — store a snapshot of all macro values as a variation.
+  addVariation: () => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    if (!e || !isRack(e.d) || !e.d.macros) return;
+    const values = e.d.macros.map((m) => m.value);
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.selected] = updateDeviceById(tracks[st.selected], e.d.id, (d) => ({
+        ...d, variations: [...(d.variations ?? []), { name: `Variation ${(d.variations?.length ?? 0) + 1}`, values }],
+      }));
+      return { tracks };
+    });
+    get().showMessage('Variation added');
+  },
+
+  // §4.3.1.4 — recall a variation's macro values.
+  applyVariation: (i) => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    const v = e?.d.variations?.[i];
+    if (!e || !v) return;
+    get().pushUndo();
+    v.values.forEach((val, mi) => { if (e.d.macros?.[mi]?.mappings.length) get().setMacro(mi, val); });
+    get().showMessage(`${v.name} recalled`);
+  },
+
+  // §4.3.1.4 — Rename / Delete / Overwrite a variation.
+  variationAction: (action, name) => {
+    const s = get();
+    if (s.variationOpts == null) return;
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+    if (!e || !isRack(e.d)) return;
+    const vi = s.variationOpts;
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.selected] = updateDeviceById(tracks[st.selected], e.d.id, (d) => {
+        const variations = (d.variations ?? []).slice();
+        if (action === 'delete') variations.splice(vi, 1);
+        else if (action === 'rename') variations[vi] = { ...variations[vi], name: (name ?? '').trim() || variations[vi].name };
+        else variations[vi] = { ...variations[vi], values: d.macros!.map((m) => m.value) };
+        return { ...d, variations };
+      });
+      return { tracks, variationOpts: action === 'rename' && name == null ? st.variationOpts : null, variationRenaming: false };
+    });
+    if (action === 'overwrite') get().showMessage('Variation overwritten');
+    if (action === 'delete') get().showMessage('Variation deleted');
+  },
+
+  /* =====================================================================
+     §5 Managing Sets, Projects, Presets, and Packs
+     ===================================================================== */
+
+  toggleSets: () =>
+    set((s) => ({
+      setsOpen: !s.setsOpen, setsSel: 0, fileCtx: null, fileMode: 'menu',
+      browse: false, swap: false, pendingDevice: null, trackOptions: null,
+    })),
+
+  // §5.1.5 — sorted view of the Set Library (date desc by default).
+  sortedSets: () => {
+    const s = get();
+    const out = s.sets.slice().sort((a, b) =>
+      s.setSortBy === 'date' ? a.date - b.date : a.name.localeCompare(b.name));
+    return s.setSortAsc ? out : out.reverse();
+  },
+
+  // §5.1 — new empty Set (Sets screen "+ New Set", or hold Session + New).
+  newSet: () => {
+    set({
+      tracks: mkInitTracks(false),
+      currentSetId: null,
+      currentSetName: 'Empty Set',
+      dirty: false,
+      setsOpen: false,
+      undoStack: [],
+      selected: 0,
+      mode: 'drum',
+      playing: false,
+      recording: false,
+    });
+    get().showMessage('New Set');
+  },
+
+  // §5.1.1 Save · §5.1.2 Shift+Save = new version · §5.1.3 Duplicate+Save = new Project.
+  saveSet: (mode) => {
+    const s = get();
+    const data = snapshotSet(s);
+    const names = s.sets.map((x) => x.name);
+    let sets = s.sets.slice();
+    let id = s.currentSetId;
+    let name = s.currentSetName;
+    const cur = sets.find((x) => x.id === id);
+
+    if (mode === 'save' && cur) {
+      sets = sets.map((x) => (x.id === id ? { ...x, data, date: Date.now() } : x));
+    } else {
+      name = mode === 'version' && cur
+        ? `${cur.name} ${sets.filter((x) => x.projectId === cur.projectId).length + 1}`
+        : autoSetName(names);
+      const projectId = mode === 'version' && cur ? cur.projectId : uid();
+      const projectName = mode === 'version' && cur ? cur.projectName : `${name} Project`;
+      id = uid();
+      sets.push({ id, name, projectId, projectName, date: Date.now(), data });
+    }
+    persistSets(sets);
+    set({ sets, currentSetId: id, currentSetName: name, dirty: false });
+    get().showMessage(
+      mode === 'version' ? `Saved new version "${name}"`
+        : mode === 'project' ? `Saved as new Project "${name}"`
+          : `Saved "${name}"`,
+    );
+  },
+
+  // §5.1.4 — open a saved Set.
+  openSet: (id) => {
+    const sv = get().sets.find((x) => x.id === id);
+    if (!sv) return;
+    const d = JSON.parse(JSON.stringify(sv.data)) as SetData;
+    // keep generated device ids unique after restoring snapshots
+    const maxId = Math.max(0, ...d.tracks.flatMap((t) => flatAll(t).map((x) => x.id)));
+    if (maxId >= nextDeviceId) nextDeviceId = maxId + 1;
+    set({
+      tracks: d.tracks, bpm: d.bpm, swing: d.swing, sampleKit: d.sampleKit,
+      activePack: d.activePack, scaleIndex: d.scaleIndex, root: d.root,
+      octave: d.octave, layout: d.layout, selected: d.selected,
+      currentSetId: sv.id, currentSetName: sv.name, dirty: false,
+      setsOpen: false, undoStack: [], playing: false, recording: false,
+      mode: d.tracks[d.selected]?.kind === 'drum' ? 'drum' : 'note',
+    });
+    if (d.sampleKit > 0) void import('../audio/engine').then((m) => m.engine.loadKit(d.sampleKit));
+    if (d.activePack) get().activatePack(d.activePack);
+    get().showMessage(`Loaded "${sv.name}"`);
+  },
+
+  // §5.2 — hold Save + press a device's display button → preset in the User Library.
+  savePreset: (flatIdx) => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const e = flatDevices(t, s.expandedRacks)[flatIdx];
+    if (!e) return;
+    const d = e.d;
+    const category = d.kind === 'audio_effect' ? 'Audio Effects'
+      : d.kind === 'midi_effect' ? 'MIDI Effects'
+        : d.kind === 'drum_rack' ? 'Drums'
+          : isRack(d) ? 'Instruments' : 'Instruments';
+    const name = presetAutoName(d.name, s.userPresets.map((p) => p.name));
+    const preset: UserPreset = {
+      id: uid(), name, category, date: Date.now(),
+      device: JSON.parse(JSON.stringify(d)) as Device,
+      params: d.kind === 'instrument' ? { ...t.params } : undefined,
+    };
+    const userPresets = [...s.userPresets, preset];
+    persistPresets(userPresets);
+    set({ userPresets });
+    get().refreshBrowseTree();
+    get().showMessage(`Saved "${d.name}" to your User Library`);
+  },
+
+  // §5.2 — load a preset from the User Library onto the selected track.
+  loadUserPreset: (id) => {
+    const s = get();
+    const p = s.userPresets.find((x) => x.id === id);
+    if (!p) return;
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const tr = { ...tracks[st.selected] };
+      const d = JSON.parse(JSON.stringify(p.device)) as Device;
+      d.id = nextDeviceId++;
+      const kind = d.kind;
+      if (kind === 'audio_effect' || kind === 'midi_effect') {
+        const [, hi] = insertRange(tr.devices, kind);
+        tr.devices = tr.devices.slice();
+        tr.devices.splice(hi, 0, d);
+        tr.selectedDevice = hi;
+      } else {
+        const idx = tr.devices.findIndex((x) => x.kind === 'instrument' || x.kind === 'drum_rack');
+        tr.devices = tr.devices.slice();
+        if (idx >= 0) tr.devices[idx] = d; else tr.devices.unshift(d);
+        tr.selectedDevice = Math.max(0, idx);
+        if (p.params) tr.params = { ...p.params };
+      }
+      tracks[st.selected] = tr;
+      return { tracks, browse: false, browsePath: [], browseSel: 0 };
+    });
+    get().showMessage(`Loaded ${p.name}`);
+  },
+
+  /* ===== §5.3 Deleting and Renaming Content ===== */
+
+  openFileCtx: (kind, id) => set({ fileCtx: { kind, id }, fileMode: 'menu' }),
+  closeFileCtx: () => set({ fileCtx: null, fileMode: 'menu' }),
+
+  confirmDeleteFile: () => {
+    const s = get();
+    if (!s.fileCtx) return;
+    const { kind, id } = s.fileCtx;
+    if (kind === 'set') {
+      const sets = s.sets.filter((x) => x.id !== id);
+      persistSets(sets);
+      set({ sets, fileCtx: null, setsSel: 0, ...(s.currentSetId === id ? { currentSetId: null } : {}) });
+      get().showMessage('Set deleted');
+    } else if (kind === 'preset') {
+      const userPresets = s.userPresets.filter((x) => x.id !== id);
+      persistPresets(userPresets);
+      set({ userPresets, fileCtx: null });
+      get().refreshBrowseTree();
+      get().showMessage('Preset deleted');
+    } else {
+      get().packDelete(id);
+      set({ fileCtx: null });
+    }
+  },
+
+  renameFile: (name) => {
+    const s = get();
+    const n = name.trim();
+    if (!s.fileCtx || !n) { set({ fileCtx: null, fileMode: 'menu' }); return; }
+    const { kind, id } = s.fileCtx;
+    if (kind === 'set') {
+      const sets = s.sets.map((x) => (x.id === id ? { ...x, name: n, date: Date.now() } : x));
+      persistSets(sets);
+      set({ sets, fileCtx: null, fileMode: 'menu', ...(s.currentSetId === id ? { currentSetName: n } : {}) });
+    } else if (kind === 'preset') {
+      const userPresets = s.userPresets.map((x) => (x.id === id ? { ...x, name: n } : x));
+      persistPresets(userPresets);
+      set({ userPresets, fileCtx: null, fileMode: 'menu' });
+      get().refreshBrowseTree();
+    }
+    get().showMessage(`Renamed to ${n}`);
+  },
+
+  refreshBrowseTree: () => {
+    const s = get();
+    rebuildUserLibraryNode(s.userPresets);
+    rebuildPacksNode(
+      s.packStates,
+      packSizeLabel,
+      (id) => filesFor(id).map((f) => f.split('/').pop()?.replace(/\.\w+$/, '') ?? f),
+    );
+    set((st) => ({ browseRev: st.browseRev + 1 }));
+  },
+
+  /* ===== §5.4 Installing and Managing Packs ===== */
+
+  // Press on a pack in Available Packs: download → pause/resume → install.
+  packPress: (id) => {
+    const s = get();
+    const ps = s.packStates[id] ?? { status: 'available' as const, progress: 0 };
+    const setPS = (p: Partial<PackState>) => {
+      set((st) => {
+        const packStates = { ...st.packStates, [id]: { ...st.packStates[id], ...p } as PackState };
+        persistPackStates(packStates);
+        return { packStates };
+      });
+      get().refreshBrowseTree();
+    };
+    const startDownload = () => {
+      setPS({ status: 'downloading' });
+      void (async () => {
+        try {
+          await fetchPackIndex();
+          const urls = packUrls(id);
+          if (!urls.length) { setPS({ status: 'available', progress: 0 }); get().showMessage('Pack unavailable'); return; }
+          const { engine } = await import('../audio/engine');
+          const complete = await engine.loadPack(
+            urls,
+            (done, total) => setPS({ progress: total ? done / total : 0 }),
+            () => get().packStates[id]?.status === 'downloading',
+          );
+          if (complete) { setPS({ status: 'downloaded', progress: 1 }); get().showMessage(`${packDef(id)?.name} downloaded — press again to install`); }
+        } catch {
+          setPS({ status: 'available', progress: 0 });
+          get().showMessage('Download failed — check connection');
+        }
+      })();
+    };
+    switch (ps.status) {
+      case 'available': startDownload(); get().showMessage(`Downloading ${packDef(id)?.name}…`); break;
+      case 'downloading': setPS({ status: 'paused' }); get().showMessage('Download paused'); break; // §5.4.1 pause
+      case 'paused': startDownload(); get().showMessage('Download resumed'); break;
+      case 'downloaded': setPS({ status: 'installed', progress: 1 }); get().showMessage(`${packDef(id)?.name} installed`); break;
+      case 'installed': get().activatePack(id); break;
+    }
+  },
+
+  // §5.4.2 — Delete Download (paused/downloaded) or Uninstall (installed).
+  packDelete: (id) => {
+    const s = get();
+    const ps = s.packStates[id];
+    if (!ps) return;
+    void import('../audio/engine').then((m) => m.engine.clearPack(packUrls(id)));
+    const packStates = { ...s.packStates, [id]: { status: 'available' as const, progress: 0 } };
+    persistPackStates(packStates);
+    set({ packStates, ...(s.activePack === id ? { activePack: null } : {}) });
+    get().refreshBrowseTree();
+    get().showMessage(ps.status === 'installed' ? `${packDef(id)?.name} uninstalled` : 'Download deleted');
+  },
+
+  // Use an installed pack as the active drum kit.
+  activatePack: (id) => {
+    const s = get();
+    if (s.packStates[id]?.status !== 'installed') return;
+    set({ activePack: id, browse: false, browsePath: [], browseSel: 0 });
+    // re-download into cache if the samples were evicted by a reload
+    void (async () => {
+      try {
+        await fetchPackIndex();
+        const { engine } = await import('../audio/engine');
+        await engine.loadPack(packUrls(id), () => {}, () => true);
+      } catch { /* offline — synth fallback */ }
+    })();
+    get().showMessage(`Pack active: ${packDef(id)?.name}`);
+  },
 }));
+
+// §5 — build the dynamic Packs / User Library browse nodes on startup.
+usePush.getState().refreshBrowseTree();

@@ -343,3 +343,143 @@ body {
 .octave-block { background: #1d1d1d; border-radius: 6px; padding: 5px; display: flex; flex-direction: column; gap: 4px; }
 .dim-btn { color: #6e6e6e; }
 .text-sm { font-size: 8.5px; }
+
+/* ===== §4.3 Racks ===== */
+.disp-devtabwrap { display: inline-flex; align-items: center; min-width: 0; }
+.disp-devtabwrap.inrack .disp-devtab { border-bottom: 1px solid var(--tc, #2fbf71); }
+.disp-devtab .rack-ico { margin-right: 3px; opacity: 0.9; letter-spacing: -1px; }
+.disp-devtab .rack-bank { margin-right: 3px; font-size: 7px; vertical-align: 1px; }
+.rack-fold {
+  background: none; border: none; cursor: pointer; padding: 0 2px;
+  color: var(--tc, #2fbf71); font-size: 9px; line-height: 1;
+}
+.rack-fold:hover { color: #fff; }
+
+/* Group / Ungroup screen (§4.3) */
+.groupscr { position: relative; display: flex; flex-direction: column; justify-content: flex-end; }
+.groupscr .b-x { position: absolute; top: 6px; left: 8px; background: none; border: none; color: #9aa39b; cursor: pointer; }
+.gs-names { color: #7ee787; font-size: 17px; padding: 0 12px 10px; overflow: hidden; text-overflow: ellipsis; }
+.gs-bar { display: flex; gap: 10px; padding: 0 10px 8px; }
+.to-opt.lit { background: #0c1f12; color: #7ee787; }
+
+/* Convert screen (§4.3) */
+.convertscr { position: relative; display: flex; flex-direction: column; justify-content: flex-end; }
+.convertscr .b-x { position: absolute; top: 6px; left: 8px; background: none; border: none; color: #9aa39b; cursor: pointer; }
+.cv-text { color: #b9c0ba; font-size: 17px; padding: 0 12px 10px; }
+.cv-name { color: #2fbf71; }
+
+/* Macro Map mode (§4.3.1.1) */
+.macromap { background: #060806; display: flex; flex-direction: column; }
+.mm-done { display: flex; justify-content: flex-end; padding: 3px 8px 0; }
+.mm-donebtn { background: none; border: none; color: #2fd0c0; cursor: pointer; font-size: 10px; }
+.mm-cell { background: none; border: none; cursor: pointer; text-align: left; }
+.mm-cell:hover .disp-label { color: #fff; }
+.mm-hint { color: #eef2ee; font-size: 15px; padding: 2px 10px; }
+.mm-pages { display: flex; gap: 4px; padding: 2px 6px 5px; margin-top: auto; }
+
+/* Macro Edit screen (§4.3.1.2) */
+.macroedit { display: flex; flex-direction: column; padding: 6px 8px; }
+.me-cols { display: grid; grid-template-columns: 1.1fr 1fr 1.6fr 1fr 1fr 0.7fr; gap: 8px; flex: 1; min-height: 0; }
+.me-col { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow: hidden; }
+.me-head { background: none; border: none; color: #2fd0c0; cursor: pointer; text-align: left; font-size: 9px; padding: 0; }
+.me-macro { background: none; border: none; color: #6e756f; cursor: pointer; text-align: left; font-size: 12px; padding: 0; }
+.me-macro.sel { color: #eef2ee; }
+.me-map { color: #2fd0c0; font-size: 10px; }
+.me-map.dim { color: #565c57; }
+.me-rename { align-self: flex-start; }
+
+/* Randomize / Variations row (§4.3.1.3/4) */
+.rk-row { display: flex; align-items: center; gap: 6px; padding: 0 8px; min-height: 26px; flex-wrap: wrap; position: relative; }
+.rk-opt {
+  background: #101510; border: none; border-radius: 3px; cursor: pointer;
+  color: #b9c0ba; font-size: 9.5px; padding: 3px 7px;
+}
+.rk-opt:hover { color: #fff; }
+.rk-opt.sel, .rk-var.sel .rk-opt { background: #1c241c; color: #fff; outline: 1px solid var(--tc, #2fbf71); }
+.rk-var { display: inline-flex; align-items: center; gap: 1px; }
+.rk-varopts { background: none; border: none; color: #6e756f; cursor: pointer; font-size: 10px; padding: 0 2px; }
+.rk-varopts:hover { color: #fff; }
+.rk-varmenu {
+  position: absolute; right: 8px; top: -4px; z-index: 3;
+  display: inline-flex; align-items: center; gap: 6px;
+  background: #060806; border: 1px solid #222722; border-radius: 4px; padding: 4px 8px;
+}
+.rk-varmenu .b-x { background: none; border: none; color: #9aa39b; cursor: pointer; padding: 0; }
+.rk-varname { color: #eef2ee; font-size: 11px; }
+
+/* Contextual Map / Unmap / Edit chip (§4.3.1) */
+.ctx-chip {
+  position: absolute; right: 8px; bottom: 28px; z-index: 2;
+  background: #0a0c0a; border: 1px solid var(--tc, #2fbf71); border-radius: 3px;
+  color: var(--tc, #2fbf71); cursor: pointer; font-size: 9.5px; padding: 3px 8px;
+}
+.ctx-chip:hover { background: var(--tc, #2fbf71); color: #0b0d0b; }
+.ctx-chips { position: absolute; right: 8px; bottom: 28px; z-index: 2; display: flex; gap: 5px; }
+.ctx-chips .ctx-chip { position: static; }
+
+/* Expanded Drum Rack pad row + chain row (§4.3) */
+.disp-paramtabs.drumpads .disp-ptab.sel { background: var(--tc, #2fbf71); }
+.dp-rack { color: var(--tc, #2fbf71); font-size: 9.5px; padding: 2px 6px; white-space: nowrap; }
+.disp-paramtabs.chains .disp-ptab.sel { background: var(--tc, #2fbf71); }
+.disp-paramtabs .disp-ptab.close { margin-left: auto; color: #9aa39b; background: none; }
+
+/* =====================================================================
+   §5 Managing Sets, Projects, Presets, and Packs
+   ===================================================================== */
+
+/* Available Packs size / status column (§5.4.1) */
+.b-size { margin-left: auto; font-size: 9.5px; color: #9aa39b; flex: none; padding-left: 8px; }
+.b-item.sel .b-size { color: #2a2d2a; }
+
+/* §5.1 Set Library screen */
+.display.setscr { gap: 10px; }
+.ss-new { background: none; border: none; cursor: pointer; color: #e8e8e8; font-size: 11px; font-weight: 600; text-align: left; }
+.ss-sort { display: flex; gap: 6px; align-items: center; }
+.ss-sortfield, .ss-sortdir { background: none; border: none; cursor: pointer; color: #e8e8e8; font-size: 10.5px; padding: 0; }
+.ss-body { display: flex; gap: 10px; flex: 1; align-items: flex-start; }
+.ss-side { width: 16%; display: flex; flex-direction: column; gap: 6px; }
+.ss-sideitem { font-size: 10.5px; color: #e8e8e8; }
+.ss-sideitem.dim { color: #6f7680; }
+.ss-list { width: 42%; display: flex; flex-direction: column; gap: 4px; }
+.ss-empty { color: #6f7680; font-size: 10.5px; padding: 4px; }
+.ss-item {
+  background: none; border: none; cursor: pointer; padding: 1px 4px;
+  color: #e8e8e8; font-size: 10.5px; text-align: left; border-radius: 1px;
+  display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden;
+}
+.ss-item.sel { background: #fff; color: #0a0a0a; }
+.ss-open { margin-left: auto; font-size: 10px; }
+.ss-more { flex: none; padding: 0 3px; font-size: 11px; cursor: pointer; }
+.ss-more:hover { color: #e63333; }
+
+/* §5.3 context menu / delete confirmation overlay */
+.fc-overlay {
+  position: absolute; inset: 0; z-index: 6;
+  background: rgba(8, 9, 8, 0.88);
+  display: flex; align-items: center; justify-content: center; gap: 14px;
+}
+.fc-x { position: absolute; top: 8px; left: 10px; }
+.fc-name { color: #fff; font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.fc-confirm { color: #fff; font-size: 13px; text-align: right; line-height: 1.35; }
+.fc-opts { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.fc-opt {
+  background: none; border: none; cursor: pointer;
+  color: #e8e8e8; font-size: 13px; padding: 1px 6px; border-radius: 1px;
+}
+.fc-opt.lit { background: #fff; color: #0a0a0a; }
+
+/* §5.3 text entry (Renaming a File) */
+.display.textentry { position: relative; gap: 6px; }
+.te-delete { position: absolute; top: 8px; right: 64px; background: none; border: none; cursor: pointer; color: #e8e8e8; font-size: 11px; }
+.te-done { position: absolute; top: 8px; right: 12px; background: none; border: none; cursor: pointer; color: #22c55e; font-size: 11px; font-weight: 600; }
+.te-text { margin: 18px 0 2px 15%; color: #fff; font-size: 15px; min-height: 20px; }
+.te-cursor { animation: te-blink 1s steps(1) infinite; }
+@keyframes te-blink { 50% { opacity: 0; } }
+.te-rows { display: flex; flex-direction: column; gap: 2px; margin-left: 15%; }
+.te-row { display: flex; gap: 2px; }
+.te-char {
+  background: none; border: none; cursor: pointer; color: #8b9197;
+  font-size: 12px; width: 18px; height: 18px; border-radius: 2px; padding: 0;
+}
+.te-char:hover { background: #fff; color: #0a0a0a; }
+.te-space { position: absolute; right: 14px; bottom: 10px; background: none; border: none; cursor: pointer; color: #e8e8e8; font-size: 11px; }

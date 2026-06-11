@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { insertRange, usePush } from '../state/store';
-import { nodeAtPath, type BNode } from '../state/browseTree';
-import { DEVICE_TABS, EFFECT_PARAM_LABELS, FILTER_TYPES, KITS, NOTE_NAMES, SCALES, TABLES } from '../types';
+import { flatDevices, insertRange, macroName, usePush } from '../state/store';
+import { nodeAtPath, pathToNames, type BNode } from '../state/browseTree';
+import { packDef } from '../state/library';
+import {
+  DEVICE_TABS, EFFECT_PARAM_LABELS, FILTER_TYPES, isRack, KITS, NOTE_NAMES,
+  RACK_ICONS, SCALES, SIMPLER_LABELS, TABLES,
+} from '../types';
 
 /* ===== Browse Mode (manual §4.1) + Hot-Swap Mode (§4.2.1) ===== */
 
@@ -52,7 +56,17 @@ function BrowseScreen({ swap }: { swap?: boolean }) {
             <button className="b-load" onClick={() => s.swapLoad(1)} title="Load Next">Load ↱</button>
           </span>
         ) : (
-          <span className="b-packs">Packs ↗</span>
+          <button
+            className="b-packs"
+            style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+            title="Jump to your Packs (§5.4.1)"
+            onClick={() => {
+              const path = pathToNames('Device', 'Packs');
+              usePush.setState({ browsePath: path, browseSel: 0 });
+            }}
+          >
+            Packs ↗
+          </button>
         )}
       </div>
       <div className="b-body">
@@ -74,6 +88,16 @@ function BrowseScreen({ swap }: { swap?: boolean }) {
                   {n.dot && <span className="b-dot" />}
                   {n.color ? <span className="b-sq" style={{ background: n.color }} /> : <span className="b-ico">{n.icon}</span>}
                   <span className="b-name">{n.name}</span>
+                  {n.rightLabel && <span className="b-size">{n.rightLabel}</span>}
+                  {isSel && n.id && (n.nodeKind === 'user-preset' || n.nodeKind === 'pack' || n.nodeKind === 'pack-installed') ? (
+                    <span
+                      className="ss-more"
+                      title="Context menu (§5.3/§5.4.2)"
+                      onClick={(e) => { e.stopPropagation(); s.browseNav('right'); }}
+                    >
+                      ⋯
+                    </span>
+                  ) : null}
                   {isSel ? (n.children?.length ? <span className="b-chev">›</span> : swap ? <span className="b-chev">⇄</span> : null) : null}
                 </button>
               );
@@ -81,6 +105,7 @@ function BrowseScreen({ swap }: { swap?: boolean }) {
           </div>
         ))}
       </div>
+      <FileCtxOverlay />
     </div>
   );
 }
@@ -271,6 +296,333 @@ function TrackOptionsScreen() {
   );
 }
 
+/* ===== §4.3 Group / Ungroup screen (Shift + device display buttons) ===== */
+
+function GroupScreen() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+  const flat = flatDevices(t, s.expandedRacks);
+  const names = s.deviceSel.map((i) => flat[i]?.d.name).filter(Boolean);
+  const single = s.deviceSel.length === 1 ? flat[s.deviceSel[0]] : undefined;
+  const canUngroup = !!single && isRack(single.d) && !single.parent;
+  const close = () => usePush.setState({ deviceSel: [] });
+
+  return (
+    <div className="display groupscr" style={{ '--tc': t.color } as CSSProperties}>
+      {s.message && <div className="disp-message">{s.message}</div>}
+      <button className="b-x" onClick={close}>✕</button>
+      <div className="gs-names">{names.join(', ')}</div>
+      <div className="gs-bar">
+        <button className={`to-opt ${s.deviceSel.length ? '' : 'dim'}`} onClick={s.groupDevices}>Group</button>
+        <button className={`to-opt ${canUngroup ? '' : 'dim'}`} onClick={s.ungroupDevice}>Ungroup</button>
+      </div>
+    </div>
+  );
+}
+
+/* ===== §4.3 Convert button — "Convert X to: Drum Pad" ===== */
+
+function ConvertScreen() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+  const src = flatDevices(t, s.expandedRacks)[t.selectedDevice]?.d ?? t.devices[0];
+
+  return (
+    <div className="display convertscr" style={{ '--tc': t.color } as CSSProperties}>
+      <button className="b-x" onClick={() => usePush.setState({ convertOpen: false })}>✕</button>
+      <div className="cv-text">
+        Convert <span className="cv-name">{src ? (src.preset ?? src.name) : '—'}</span> to:
+      </div>
+      <div className="gs-bar">
+        <button className="to-opt lit" onClick={s.convertToDrumRack}>Drum Pad</button>
+      </div>
+    </div>
+  );
+}
+
+/* ===== §4.3.1.1 Macro Map mode ===== */
+
+function MacroMapScreen() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+  const rack = t.devices.find(isRack);
+  const macros = rack?.macros ?? [];
+  const bank = s.macroBank;
+  const done = () => usePush.setState({ macroMap: false, macroSource: null });
+
+  return (
+    <div className="display macromap" style={{ '--tc': t.color } as CSSProperties}>
+      {s.message && <div className="disp-message">{s.message}</div>}
+      <div className="mm-done"><button className="mm-donebtn" onClick={done}>✔ Done</button></div>
+      <div className="disp-params">
+        {Array.from({ length: 8 }, (_, i) => {
+          const mi = bank * 8 + i;
+          const m = macros[mi];
+          if (!m) return <div className="disp-cell" key={i} />;
+          return (
+            <button key={i} className="disp-cell mm-cell" onClick={() => s.mapToMacro(mi)}>
+              <div className="disp-label">{macroName(m, mi)}</div>
+              <div className="disp-value">{Math.round(m.value * 127)}</div>
+              <KnobArc value={m.value} color="var(--tc)" />
+            </button>
+          );
+        })}
+      </div>
+      <div className="mm-hint">Touch any encoder to map {s.macroSource?.param}</div>
+      <div className="mm-pages">
+        <button className={`disp-ptab ${bank === 0 ? 'sel' : ''}`} onClick={() => usePush.setState({ macroBank: 0 })}>Page 1</button>
+        <button className={`disp-ptab ${bank === 1 ? 'sel' : ''}`} onClick={() => usePush.setState({ macroBank: 1 })}>Page 2</button>
+      </div>
+    </div>
+  );
+}
+
+/* ===== §4.3.1.2 Macro Edit screen ===== */
+
+function MacroEditScreen() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+  const entry = flatDevices(t, s.expandedRacks)[t.selectedDevice];
+  const rack = entry && isRack(entry.d) ? entry.d : t.devices.find(isRack);
+  const macros = rack?.macros ?? [];
+  const mi = s.macroEdit ?? 0;
+  const m = macros[mi];
+  const [name, setName] = useState('');
+  if (!m) return null;
+  const done = () => usePush.setState({ macroEdit: null, macroRenaming: false });
+
+  return (
+    <div className="display macroedit" style={{ '--tc': t.color } as CSSProperties}>
+      {s.message && <div className="disp-message">{s.message}</div>}
+      <div className="me-cols">
+        <div className="me-col">
+          <div className="disp-label">Macro</div>
+          {macros.map((mm, i) => (mm.mappings.length || i === mi ? (
+            <button key={i} className={`me-macro ${i === mi ? 'sel' : ''}`} onClick={() => usePush.setState({ macroEdit: i })}>
+              {macroName(mm, i)}
+            </button>
+          ) : null))}
+        </div>
+        <div className="me-col">
+          <button className="me-head" onClick={() => { setName(macroName(m, mi)); usePush.setState({ macroRenaming: true }); }}>Rename</button>
+          {s.macroRenaming ? (
+            <input
+              className="to-rename me-rename"
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') s.renameMacro(name);
+                if (e.key === 'Escape') usePush.setState({ macroRenaming: false });
+              }}
+              onBlur={() => s.renameMacro(name)}
+            />
+          ) : (
+            <>
+              <div className="disp-label">{macroName(m, mi)}</div>
+              <div className="disp-value">{Math.round(m.value * 127)}</div>
+              <KnobArc value={m.value} color="var(--tc)" />
+            </>
+          )}
+        </div>
+        <div className="me-col wide">
+          <div className="disp-label">Macro Mappings</div>
+          {m.mappings.length
+            ? m.mappings.map((map, i) => <div key={i} className="me-map">{map.device} | {map.param}</div>)
+            : <div className="me-map dim">—</div>}
+        </div>
+        <div className="me-col">
+          <button className="me-head" onClick={s.deleteMacroMap}>Delete Map</button>
+          <div className="disp-label">Min</div>
+          <div className="disp-value">{Math.round(m.min * 100)} %</div>
+          <KnobArc value={m.min} color="var(--tc)" />
+        </div>
+        <div className="me-col">
+          <div className="disp-label">Max</div>
+          <div className="disp-value">{Math.round(m.max * 100)} %</div>
+          <KnobArc value={m.max} color="var(--tc)" />
+        </div>
+        <div className="me-col">
+          <button className="mm-donebtn" onClick={done}>✔ Done</button>
+        </div>
+      </div>
+      <div className="mm-hint dim">Encoders: 1 select macro · 3 value · 5 min · 6 max</div>
+    </div>
+  );
+}
+
+/* =====================================================================
+   §5 Managing Sets, Projects, Presets, and Packs
+   ===================================================================== */
+
+/** Name of the item a §5.3 context menu refers to. */
+function fileCtxName(s: ReturnType<typeof usePush.getState>): string {
+  if (!s.fileCtx) return '';
+  const { kind, id } = s.fileCtx;
+  if (kind === 'set') return s.sets.find((x) => x.id === id)?.name ?? '';
+  if (kind === 'preset') return s.userPresets.find((x) => x.id === id)?.name ?? '';
+  return id;
+}
+
+/* §5.3 — Delete / Rename context menu + delete confirmation overlay. */
+function FileCtxOverlay() {
+  const s = usePush();
+  const [confirming, setConfirming] = useState(false);
+  if (!s.fileCtx || s.fileMode === 'rename') return null;
+  const name = fileCtxName(s);
+  const isPack = s.fileCtx.kind === 'pack';
+  const packInstalled = isPack && s.packStates[s.fileCtx.id]?.status === 'installed';
+
+  return (
+    <div className="fc-overlay">
+      <button className="b-x fc-x" onClick={() => { setConfirming(false); s.closeFileCtx(); }}>✕</button>
+      {confirming ? (
+        <>
+          <div className="fc-confirm">Are you sure you want to<br />permanently delete this file?</div>
+          <div className="fc-opts">
+            <button className="fc-opt lit" onClick={() => { setConfirming(false); s.confirmDeleteFile(); }}>Delete</button>
+            <button className="fc-opt" onClick={() => { setConfirming(false); s.closeFileCtx(); }}>Cancel</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <span className="fc-name">🗎 {name}</span>
+          <div className="fc-opts">
+            {isPack ? (
+              <button className="fc-opt lit" onClick={() => setConfirming(true)}>
+                {packInstalled ? 'Uninstall' : 'Delete Download'}
+              </button>
+            ) : (
+              <>
+                <button className="fc-opt lit" onClick={() => setConfirming(true)}>Delete</button>
+                <button className="fc-opt" onClick={() => usePush.setState({ fileMode: 'rename' })}>Rename</button>
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/* §5.3 — Push-style text entry screen (Renaming a File). */
+const CHAR_ROWS = [
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''),
+  'abcdefghijklmnopqrstuvwxyz'.split(''),
+  [...'0123456789', '.', '-', '_', '!', '@', '#', '$', '%', '^', '&', '*', '`', '\'', '"', ';', ':'],
+  ['~', '=', '+', ',', '?', '|', '\\', '/', '(', ')', '[', ']', '{', '}', '<', '>'],
+];
+
+function TextEntryScreen({ initial, onDone, onCancel }: {
+  initial: string; onDone: (name: string) => void; onCancel: () => void;
+}) {
+  const [text, setText] = useState(initial);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      e.stopPropagation();
+      if (e.key === 'Enter') onDone(text);
+      else if (e.key === 'Escape') onCancel();
+      else if (e.key === 'Backspace') setText((t) => t.slice(0, -1));
+      else if (e.key.length === 1) setText((t) => t + e.key);
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey, { capture: true });
+    return () => window.removeEventListener('keydown', onKey, { capture: true });
+  }, [text, onDone, onCancel]);
+
+  return (
+    <div className="display textentry">
+      <button className="b-x" onClick={onCancel}>✕</button>
+      <button className="te-delete" onClick={() => setText((t) => t.slice(0, -1))}>‹ Delete</button>
+      <button className="te-done" onClick={() => onDone(text)}>Done</button>
+      <div className="te-text">{text}<span className="te-cursor">|</span></div>
+      <div className="te-rows">
+        {CHAR_ROWS.map((row, ri) => (
+          <div className="te-row" key={ri}>
+            {row.map((c) => (
+              <button key={c} className="te-char" onClick={() => setText((t) => t + c)}>{c}</button>
+            ))}
+          </div>
+        ))}
+      </div>
+      <button className="te-space" onClick={() => setText((t) => t + ' ')}>Space</button>
+    </div>
+  );
+}
+
+/* §5.1 — the Set Library (Sets button). */
+function SetsScreen() {
+  const s = usePush();
+  const sets = s.sortedSets();
+  const sel = Math.min(s.setsSel, Math.max(0, sets.length - 1));
+
+  return (
+    <div className="display setscr" style={{ '--tc': '#e6e6e6' } as CSSProperties}>
+      {s.message && <div className="disp-message">{s.message}</div>}
+      <div className="b-head">
+        <button className="b-x" onClick={s.toggleSets}>✕</button>
+        <button className="ss-new" onClick={s.newSet}>+ New Set</button>
+        <span className="ss-sort">
+          <button
+            className="ss-sortfield"
+            title="Sort Sets — third encoder switches Date/Name (§5.1.5)"
+            onClick={() => usePush.setState({ setSortBy: s.setSortBy === 'date' ? 'name' : 'date' })}
+          >
+            {s.setSortBy === 'date' ? 'Date' : 'Name'}
+          </button>
+          <button
+            className="ss-sortdir"
+            title="Ascending / descending"
+            onClick={() => usePush.setState({ setSortAsc: !s.setSortAsc })}
+          >
+            {s.setSortAsc ? '▲' : '▼'}
+          </button>
+        </span>
+        <span className="b-check dim">☐ Favorites</span>
+      </div>
+      <div className="ss-body">
+        <div className="ss-side">
+          <div className="ss-sideitem dim">🗋 Set Library</div>
+          <div className="ss-sideitem">🗎 Sets</div>
+        </div>
+        <div className="ss-list">
+          {sets.length === 0 && <div className="ss-empty">No saved Sets — press Save to keep this one</div>}
+          {sets.map((sv, i) => {
+            const isSel = i === sel;
+            const isCurrent = sv.id === s.currentSetId;
+            return (
+              <button
+                key={sv.id}
+                className={`ss-item ${isSel ? 'sel' : ''}`}
+                onClick={() => (isSel ? s.openSet(sv.id) : usePush.setState({ setsSel: i }))}
+                title={`${sv.projectName} · ${new Date(sv.date).toLocaleString()}`}
+              >
+                {isCurrent && s.dirty && <span className="b-dot" />}
+                <span className="b-ico">🗎</span>
+                <span className="b-name">{sv.name}</span>
+                {isSel && (
+                  <>
+                    <span className="ss-open">⇄</span>
+                    <span
+                      className="ss-more"
+                      title="Delete / Rename (§5.3) — or nudge the jog wheel right"
+                      onClick={(e) => { e.stopPropagation(); s.openFileCtx('set', sv.id); }}
+                    >
+                      ⋯
+                    </span>
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <FileCtxOverlay />
+    </div>
+  );
+}
+
 /* ===== shared bottom track row ===== */
 
 function TrackRow() {
@@ -304,33 +656,82 @@ export default function DisplayScreen() {
   const p = t.params;
   const isDrum = t.kind === 'drum';
   const tc = t.color;
-  const device = t.devices[t.selectedDevice];
+  const flat = flatDevices(t, s.expandedRacks);
+  const entry = flat[Math.min(t.selectedDevice, flat.length - 1)];
+  const device = entry?.d;
+  const deviceIsRack = isRack(device);
   const isFx = device && (device.kind === 'audio_effect' || device.kind === 'midi_effect');
   const grayed = (device?.muted ?? false) || t.frozen; // §4.2 muted device params gray out
 
+  // §5.3 — rename screen takes over the whole display
+  if (s.fileCtx && s.fileMode === 'rename') {
+    return (
+      <TextEntryScreen
+        initial={fileCtxName(s)}
+        onDone={(n) => s.renameFile(n)}
+        onCancel={() => usePush.setState({ fileMode: 'menu' })}
+      />
+    );
+  }
+  if (s.setsOpen) return <SetsScreen />;
   if (s.swap) return <BrowseScreen swap />;
   if (s.browse) return <BrowseScreen />;
   if (s.pendingDevice) return <ChoosePositionScreen />;
   if (s.trackOptions != null) return <TrackOptionsScreen />;
+  if (s.macroMap) return <MacroMapScreen />;
+  if (s.macroEdit != null) return <MacroEditScreen />;
+  if (s.convertOpen) return <ConvertScreen />;
+  if (s.deviceSel.length > 0) return <GroupScreen />;
 
   const fxLabels = device ? EFFECT_PARAM_LABELS[device.name] ?? ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'] : [];
+  const macros = deviceIsRack ? device!.macros ?? [] : [];
+  const variations = deviceIsRack ? device!.variations ?? [] : [];
+  // §4.3 — expanded Drum Rack pad selected → show the pad's Simpler params
+  const drumPad = device?.kind === 'drum_rack' && s.drumChainSel != null ? device.chains?.[s.drumChainSel] : undefined;
+  const drumPadDev = drumPad?.devices[0];
+
+  // §4.3.1 — contextual option for the touched encoder (Map / Unmap+Edit)
+  const touched = s.touchedEnc;
+  const touchedMacro = deviceIsRack && touched != null ? macros[s.macroBank * 8 + touched] : undefined;
+  const canMap = !deviceIsRack && !drumPadDev && touched != null && device
+    && (entry?.parent != null || t.devices.some(isRack)); // parameter must live where a Rack can host it
 
   return (
     <div className="display" style={{ '--tc': tc } as CSSProperties}>
       {s.message && <div className="disp-message">{s.message}</div>}
       <div className="disp-header">
         <span className="disp-devtabs">
-          {t.devices.map((d, i) => (
-            <button
-              key={d.id}
-              className={`disp-devtab ${i === t.selectedDevice ? 'sel' : ''} ${d.muted ? 'muted' : ''}`}
-              title={`${d.name}${d.preset && d.preset !== d.name ? ` · ${d.preset}` : ''} — click again for parameter tabs; hold Mute/Delete + click to mute/delete`}
-              onClick={() => s.pressDeviceBtn(i)}
-            >
-              {d.muted ? '⊘ ' : ''}{d.name}
-            </button>
-          ))}
-          {t.devices.length === 0 && <span className="disp-devtab empty">No devices — press + to add</span>}
+          {flat.map((e, i) => {
+            const d = e.d;
+            const sel = i === t.selectedDevice;
+            const expanded = isRack(d) && d.kind !== 'drum_rack' && s.expandedRacks.includes(d.id);
+            const bankDots = isRack(d) && sel ? (s.macroBank === 0 ? '●' : '●●') : '';
+            return (
+              <span key={d.id} className={`disp-devtabwrap ${e.parent ? 'inrack' : ''}`}>
+                <button
+                  className={`disp-devtab ${sel ? 'sel' : ''} ${d.muted ? 'muted' : ''} ${e.parent ? 'inrack' : ''}`}
+                  title={`${d.name}${d.preset && d.preset !== d.name ? ` · ${d.preset}` : ''}${isRack(d) ? ' — Rack (§4.3): ▸ expands · selected press toggles macro bank · Shift+press: Group/Ungroup' : ' — click again for parameter tabs'}`}
+                  onPointerDown={() => { if (!e.parent) usePush.getState().holdDeviceBtn(i); }}
+                  onPointerUp={() => usePush.getState().holdDeviceBtn(null)}
+                  onClick={() => s.pressDeviceBtn(i)}
+                >
+                  {RACK_ICONS[d.kind] ? <span className="rack-ico">{RACK_ICONS[d.kind]}</span> : null}
+                  {bankDots && <span className="rack-bank">{bankDots}</span>}
+                  {d.muted ? '⊘ ' : ''}{d.name}
+                </button>
+                {isRack(d) && (
+                  <button
+                    className="rack-fold"
+                    title={d.kind === 'drum_rack' ? 'Expand Drum Rack pads (§4.3)' : expanded ? 'Fold Rack' : 'Expand Rack'}
+                    onClick={() => s.toggleRackExpand(i)}
+                  >
+                    {d.kind === 'drum_rack' ? (s.drumPadsOpen ? '▾' : '▸') : expanded ? '▾' : '▸'}
+                  </button>
+                )}
+              </span>
+            );
+          })}
+          {flat.length === 0 && <span className="disp-devtab empty">No devices — press + to add</span>}
         </span>
         <span className="disp-meta">
           {s.playing ? `▶ ${(s.currentStep % 32) + 1}` : ''}{s.recording ? ' ● ' : ''}
@@ -339,7 +740,27 @@ export default function DisplayScreen() {
       </div>
       <div className={grayed ? 'disp-grayed' : undefined} style={{ display: 'contents' }}>
         <div className={`disp-params ${grayed ? 'gray' : ''}`}>
-          {isFx ? (
+          {deviceIsRack && !drumPadDev ? (
+            // §4.3.1 — Rack parameter bank (8 macros per page)
+            Array.from({ length: 8 }, (_, i) => {
+              const mi = s.macroBank * 8 + i;
+              const m = macros[mi];
+              if (!m) return <div className="disp-cell" key={i} />;
+              const mapped = m.mappings.length > 0;
+              return (
+                <ParamCell
+                  key={i}
+                  label={macroName(m, mi)}
+                  value={`${Math.round(m.value * 127)}`}
+                  knob={mapped ? m.value : undefined}
+                />
+              );
+            })
+          ) : drumPadDev ? (
+            SIMPLER_LABELS.map((label, i) => (
+              <ParamCell key={i} label={label} value={`${Math.round(drumPadDev.fx[i] * 100)}`} unit="%" knob={drumPadDev.fx[i]} />
+            ))
+          ) : isFx ? (
             fxLabels.map((label, i) => (
               <ParamCell key={i} label={label} value={label === '—' ? '' : `${Math.round(device.fx[i] * 100)}`} unit={label === '—' ? undefined : '%'} knob={label === '—' ? undefined : device.fx[i]} />
             ))
@@ -356,15 +777,77 @@ export default function DisplayScreen() {
             </>
           )}
         </div>
-        <div className={`disp-visuals ${grayed ? 'gray' : ''}`}>
-          {!isFx && <Wavetable table={p.table} position={p.position} color={grayed ? '#9aa0a6' : tc} />}
-          {!isFx && <FilterCurve type={p.filterType} freq={p.freq} res={p.res} color={grayed ? '#9aa0a6' : tc} />}
-          {isDrum && !isFx && (
-            <span className="disp-kit">Kit: {KITS[s.sampleKit].name}{s.kitLoading ? ' …' : ''}</span>
-          )}
-        </div>
+        {deviceIsRack && !drumPadDev ? (
+          // §4.3.1.3/4 — Randomize Macros · Add Variation · stored variations
+          <div className="rk-row">
+            <button className={`rk-opt ${s.rackJogSel === 0 ? 'sel' : ''}`} title="Randomize Macros (§4.3.1.3) — jog wheel: select + press" onClick={s.randomizeMacros}>+ ⚄ Randomize Macros</button>
+            <button className={`rk-opt ${s.rackJogSel === 1 ? 'sel' : ''}`} title="Add Variation (§4.3.1.4)" onClick={s.addVariation}>+ Add Variation</button>
+            {variations.map((v, i) => (
+              <span key={i} className={`rk-var ${s.rackJogSel === 2 + i ? 'sel' : ''}`}>
+                <button className="rk-opt" onClick={() => s.applyVariation(i)} title="Recall this variation">▸ {v.name}</button>
+                <button className="rk-varopts" title="Rename / Delete / Overwrite" onClick={() => usePush.setState({ variationOpts: i, variationRenaming: false })}>⋯</button>
+              </span>
+            ))}
+            {s.variationOpts != null && variations[s.variationOpts] && (
+              <span className="rk-varmenu">
+                <button className="b-x" onClick={() => usePush.setState({ variationOpts: null, variationRenaming: false })}>✕</button>
+                <span className="rk-varname">{variations[s.variationOpts].name}</span>
+                {s.variationRenaming ? (
+                  <VariationRename name={variations[s.variationOpts].name} />
+                ) : (
+                  <>
+                    <button className="to-opt" onClick={() => usePush.setState({ variationRenaming: true })}>Rename</button>
+                    <button className="to-opt" onClick={() => s.variationAction('delete')}>Delete</button>
+                    <button className="to-opt" onClick={() => s.variationAction('overwrite')}>Overwrite</button>
+                  </>
+                )}
+              </span>
+            )}
+          </div>
+        ) : (
+          <div className={`disp-visuals ${grayed ? 'gray' : ''}`}>
+            {!isFx && !drumPadDev && <Wavetable table={p.table} position={p.position} color={grayed ? '#9aa0a6' : tc} />}
+            {!isFx && !drumPadDev && <FilterCurve type={p.filterType} freq={p.freq} res={p.res} color={grayed ? '#9aa0a6' : tc} />}
+            {isDrum && !isFx && (
+              <span className="disp-kit">
+                Kit: {s.activePack ? `${packDef(s.activePack)?.name ?? s.activePack} 🗀` : KITS[s.sampleKit].name}
+                {s.kitLoading ? ' …' : ''}
+              </span>
+            )}
+          </div>
+        )}
       </div>
-      {s.deviceTabsOpen && device ? (
+      {/* §4.3.1 — contextual Map / Unmap / Edit chip for the touched encoder */}
+      {canMap && (
+        <button className="ctx-chip" onClick={s.startMacroMap} title="Map this parameter to a macro (§4.3.1.1)">∷← Map</button>
+      )}
+      {touchedMacro && touchedMacro.mappings.length > 0 && (
+        <span className="ctx-chips">
+          <button className="ctx-chip" onClick={() => s.unmapMacro(s.macroBank * 8 + touched!)} title="Remove this macro's assignments (§4.3.1)">Unmap</button>
+          <button className="ctx-chip" onClick={() => usePush.setState({ macroEdit: s.macroBank * 8 + touched!, touchedEnc: null })} title="Edit macro (§4.3.1.2)">Edit</button>
+        </span>
+      )}
+      {s.chainsOpen && deviceIsRack && device!.kind !== 'drum_rack' ? (
+        // §4.3 — chains revealed by holding the Rack's display button
+        <div className="disp-paramtabs chains">
+          {(device!.chains ?? []).map((c, i) => (
+            <button key={i} className={`disp-ptab ${i === (device!.selectedChain ?? 0) ? 'sel' : ''}`} onClick={() => s.selectChain(i)}>
+              {c.name}
+            </button>
+          ))}
+          <button className="disp-ptab close" onClick={() => usePush.setState({ chainsOpen: false })}>✕</button>
+        </div>
+      ) : s.drumPadsOpen && device?.kind === 'drum_rack' ? (
+        // §4.3 — expanded Drum Rack: pads along the lower display
+        <div className="disp-paramtabs drumpads">
+          <span className="dp-rack">⠿ {t.name}</span>
+          {(device.chains ?? []).map((c, i) => (
+            <button key={i} className={`disp-ptab ${i === s.drumChainSel ? 'sel' : ''}`} onClick={() => s.selectDrumChain(i)}>
+              {c.name}
+            </button>
+          ))}
+        </div>
+      ) : s.deviceTabsOpen && device && !deviceIsRack ? (
         // §4.2 Device Parameter Tabs — selected with the lower display buttons
         <div className="disp-paramtabs">
           {DEVICE_TABS[device.kind].map((tab, i) => (
@@ -381,5 +864,24 @@ export default function DisplayScreen() {
         <TrackRow />
       )}
     </div>
+  );
+}
+
+/** Inline rename input for a variation — §4.3.1.4. */
+function VariationRename({ name: initial }: { name: string }) {
+  const s = usePush();
+  const [name, setName] = useState(initial);
+  return (
+    <input
+      className="to-rename me-rename"
+      autoFocus
+      value={name}
+      onChange={(e) => setName(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') s.variationAction('rename', name);
+        if (e.key === 'Escape') usePush.setState({ variationRenaming: false });
+      }}
+      onBlur={() => s.variationAction('rename', name)}
+    />
   );
 }
