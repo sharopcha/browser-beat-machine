@@ -181,7 +181,7 @@ export default function PushDevice() {
           </div>
           <DisplayScreen />
           <div className="display-right">
-            <PushButton label="+" className="big-plus" title="Add device/track" onClick={() => s.showMessage('Add device')} />
+            <PushButton label="+" className="big-plus" title="Add — enter Browse Mode" active={s.browse} onClick={s.toggleBrowse} />
             <PushButton
               icon={<IconSwap />}
               title={t.kind === 'drum' ? 'Swap — cycle sample kit' : 'Swap — cycle wavetable'}
@@ -285,11 +285,11 @@ export default function PushDevice() {
           {/* right column */}
           <div className="right-col">
             <div className="dpad">
-              <PushButton icon={<>▲</>} className="d-up" onClick={() => usePush.setState({ octave: Math.min(7, s.octave + 1) })} title="Up" />
-              <PushButton icon={<>◀</>} className="d-left" onClick={() => usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
-              <PushButton icon={<>•</>} className="d-center" onClick={() => s.showMessage('Enter')} title="Enter" />
-              <PushButton icon={<>▶</>} className="d-right" onClick={() => usePush.setState({ root: (s.root + 1) % 12 })} title="Right" />
-              <PushButton icon={<>▼</>} className="d-down" onClick={() => usePush.setState({ octave: Math.max(0, s.octave - 1) })} title="Down" />
+              <PushButton icon={<>▲</>} className="d-up" onClick={() => s.browse ? s.browseNav('up') : usePush.setState({ octave: Math.min(7, s.octave + 1) })} title="Up" />
+              <PushButton icon={<>◀</>} className="d-left" onClick={() => s.browse ? s.browseNav('left') : usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
+              <PushButton icon={<>•</>} className="d-center" onClick={() => s.browse ? s.browseNav('enter') : s.showMessage('Enter')} title="Enter" />
+              <PushButton icon={<>▶</>} className="d-right" onClick={() => s.browse ? s.browseNav('right') : usePush.setState({ root: (s.root + 1) % 12 })} title="Right" />
+              <PushButton icon={<>▼</>} className="d-down" onClick={() => s.browse ? s.browseNav('down') : usePush.setState({ octave: Math.max(0, s.octave - 1) })} title="Down" />
             </div>
             <div className="rgrid two">
               <PushButton icon={<IconScaleGrid />} label="Scale" className="stack" onClick={() => { const n = (s.scaleIndex + 1) % SCALES.length; usePush.setState({ scaleIndex: n }); s.showMessage(`Scale: ${SCALES[n].name}`); }} />

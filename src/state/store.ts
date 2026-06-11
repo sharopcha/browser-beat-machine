@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { Clip, Mode, SynthParams, Track } from '../types';
+import { nodeAtPath } from './browseTree';
 
 const emptyClip = (): Clip => ({ exists: false, notes: [], length: 32 });
 
@@ -77,6 +78,9 @@ export interface PushState {
   kitLoading: boolean;
   pitchBend: number; // -1..1
   message: string | null;
+  browse: boolean;     // Browse Mode (Add button) — manual §4.1
+  browsePath: number[]; // child indices from BROWSE_ROOT to the current level
+  browseSel: number;    // highlighted item index at the current level
   heldPads: Record<number, boolean>;
   lastTap: number;
   undoStack: { tracks: Track[] }[];
@@ -99,6 +103,8 @@ export interface PushState {
   doubleLoop: () => void;
   quantizeClip: () => void;
   showMessage: (m: string) => void;
+  toggleBrowse: () => void;
+  browseNav: (dir: 'up' | 'down' | 'left' | 'right' | 'enter') => void;
 }
 
 let msgTimer: ReturnType<typeof setTimeout> | null = null;
@@ -133,6 +139,9 @@ export const usePush = create<PushState>((set, get) => ({
   kitLoading: false,
   pitchBend: 0,
   message: null,
+  browse: false,
+  browsePath: [],
+  browseSel: 0,
   heldPads: {},
   lastTap: 0,
   undoStack: [],
@@ -340,5 +349,31 @@ export const usePush = create<PushState>((set, get) => ({
     if (msgTimer) clearTimeout(msgTimer);
     set({ message: m });
     msgTimer = setTimeout(() => set({ message: null }), 1800);
+  },
+
+  toggleBrowse: () => set((s) => ({ browse: !s.browse, browsePath: [], browseSel: 0 })),
+
+  browseNav: (dir) => {
+    const s = get();
+    if (!s.browse) return;
+    const items = nodeAtPath(s.browsePath).children ?? [];
+    const sel = s.browseSel;
+    if (dir === 'up') set({ browseSel: Math.max(0, sel - 1) });
+    else if (dir === 'down') set({ browseSel: Math.min(items.length - 1, sel + 1) });
+    else if (dir === 'left') {
+      if (s.browsePath.length === 0) set({ browse: false });
+      else set({
+        browsePath: s.browsePath.slice(0, -1),
+        browseSel: s.browsePath[s.browsePath.length - 1] ?? 0,
+      });
+    } else { // right or enter
+      const n = items[sel];
+      if (!n) return;
+      if (n.children?.length) set({ browsePath: [...s.browsePath, sel], browseSel: 0 });
+      else if (dir === 'enter') {
+        get().showMessage(`Loaded ${n.name}`);
+        set({ browse: false, browsePath: [], browseSel: 0 });
+      }
+    }
   },
 }));

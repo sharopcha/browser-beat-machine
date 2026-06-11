@@ -114,6 +114,15 @@ function useKeyboardPads() {
         togglePlay();
         return;
       }
+      // Browse Mode: arrows/Enter navigate the display, Escape closes (manual §4.1)
+      if (st.browse) {
+        if (e.key === 'ArrowUp') { e.preventDefault(); st.browseNav('up'); return; }
+        if (e.key === 'ArrowDown') { e.preventDefault(); st.browseNav('down'); return; }
+        if (e.key === 'ArrowLeft') { e.preventDefault(); st.browseNav('left'); return; }
+        if (e.key === 'ArrowRight') { e.preventDefault(); st.browseNav('right'); return; }
+        if (e.key === 'Enter') { e.preventDefault(); st.browseNav('enter'); return; }
+        if (e.key === 'Escape') { e.preventDefault(); usePush.setState({ browse: false, browsePath: [], browseSel: 0 }); return; }
+      }
       if (e.key === 'ArrowUp') { e.preventDefault(); usePush.setState({ octave: Math.min(7, st.octave + 1) }); st.showMessage(`Octave ${Math.min(7, st.octave + 1)}`); return; }
       if (e.key === 'ArrowDown') { e.preventDefault(); usePush.setState({ octave: Math.max(0, st.octave - 1) }); st.showMessage(`Octave ${Math.max(0, st.octave - 1)}`); return; }
       if (e.key === 'ArrowLeft') { e.preventDefault(); usePush.setState({ root: (st.root + 11) % 12 }); return; }
