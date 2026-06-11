@@ -1,0 +1,84 @@
+export type TrackKind = 'drum' | 'synth';
+export type Mode = 'note' | 'drum' | 'session';
+
+export interface SynthParams {
+  oscMix: number;      // 0..1 (osc1/osc2 mix)
+  table: number;       // wavetable index
+  position: number;    // 0..1 wavetable position
+  filterType: number;  // 0 LP / 1 HP / 2 BP
+  freq: number;        // 0..1 -> 20Hz..18kHz log
+  res: number;         // 0..1
+  modTime: number;     // 0..1 LFO rate
+  modAmt: number;      // 0..1 LFO depth -> filter
+}
+
+export interface Note {
+  step: number;
+  note: number; // midi
+  vel: number;  // 0..1
+}
+
+export interface Clip {
+  exists: boolean;
+  notes: Note[];
+  length: number; // steps
+}
+
+export interface Track {
+  name: string;
+  color: string;
+  kind: TrackKind;
+  params: SynthParams;
+  volume: number;
+  mute: boolean;
+  solo: boolean;
+  clips: Clip[];
+  playingClip: number; // -1 none
+}
+
+export const TABLES = ['Basics', 'Squarely', 'Saw Stack', 'Formant', 'Glass', 'Digital'] as const;
+export const FILTER_TYPES = ['LP24', 'HP12', 'BP12'] as const;
+export const SCALES: { name: string; iv: number[] }[] = [
+  { name: 'Major', iv: [0, 2, 4, 5, 7, 9, 11] },
+  { name: 'Minor', iv: [0, 2, 3, 5, 7, 8, 10] },
+  { name: 'Dorian', iv: [0, 2, 3, 5, 7, 9, 10] },
+  { name: 'Mixolydian', iv: [0, 2, 4, 5, 7, 9, 10] },
+  { name: 'Pentatonic', iv: [0, 2, 4, 7, 9] },
+  { name: 'Min Pentatonic', iv: [0, 3, 5, 7, 10] },
+  { name: 'Phrygian', iv: [0, 1, 3, 5, 7, 8, 10] },
+  { name: 'Harmonic Minor', iv: [0, 2, 3, 5, 7, 8, 11] },
+];
+export const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+export const REPEAT_RATES = ['1/32t', '1/32', '1/16t', '1/16', '1/8t', '1/8', '1/4t', '1/4'];
+// steps (in 16th-note units) per repeat rate
+export const RATE_STEPS = [1 / 3, 0.5, 2 / 3, 1, 4 / 3, 2, 8 / 3, 4];
+export const LAYOUTS = ['4ths', '3rds', 'Sequential'] as const;
+
+/**
+ * Drum sample kits, streamed from the free Tone.js sample CDN
+ * (GitHub Pages, CORS-enabled, no API key required).
+ * `base: null` = the built-in synthesized 808 kit.
+ * Each remote kit provides kick/snare/hihat/tom1/tom2/tom3 mp3s;
+ * sounds without a sample fall back to synthesis automatically.
+ */
+export interface SampleKit { name: string; base: string | null }
+const CDN = 'https://tonejs.github.io/audio/drum-samples';
+export const KITS: SampleKit[] = [
+  { name: '808 Synth', base: null },
+  { name: 'CR-78', base: `${CDN}/CR78` },
+  { name: 'LinnDrum', base: `${CDN}/LINN` },
+  { name: 'Kit 8', base: `${CDN}/Kit8` },
+  { name: 'KPR-77', base: `${CDN}/KPR77` },
+  { name: 'R8', base: `${CDN}/R8` },
+  { name: 'Stark', base: `${CDN}/Stark` },
+  { name: 'Techno', base: `${CDN}/Techno` },
+  { name: 'FM 4-OP', base: `${CDN}/4OP-FM` },
+  { name: 'Bongos', base: `${CDN}/Bongos` },
+];
+
+export const DRUM_NAMES = [
+  'Kick', 'Kick 2', 'Snare', 'Clap',
+  'CH Hat', 'OH Hat', 'Ride', 'Crash',
+  'Tom Lo', 'Tom Mid', 'Tom Hi', 'Rim',
+  'Shaker', 'Cowbell', 'Conga', 'Perc',
+];
