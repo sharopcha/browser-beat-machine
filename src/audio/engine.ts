@@ -15,9 +15,11 @@ class Voice {
   lfo: OscillatorNode;
   lfoGain: GainNode;
   note: number;
+  baseFreq: number;
 
   constructor(ctx: AudioContext, out: GainNode, note: number, vel: number, p: SynthParams, when: number) {
     this.note = note;
+    this.baseFreq = freqOf(p.freq);
     const f = 440 * Math.pow(2, (note - 69) / 12);
     const tables: OscillatorType[][] = [
       ['sine', 'triangle'], ['square', 'sawtooth'], ['sawtooth', 'sawtooth'],
@@ -58,6 +60,13 @@ class Voice {
     this.osc1.start(when);
     this.osc2.start(when);
     this.lfo.start(when);
+  }
+
+  /** Aftertouch: 0..1 finger pressure -> opens the filter (Push-style pressure modulation). */
+  pressure(amount: number) {
+    const t = this.osc1.context.currentTime;
+    const f = Math.min(18000, this.baseFreq * (1 + amount * 2.5));
+    this.filter.frequency.setTargetAtTime(f, t, 0.02);
   }
 
   bend(semitones: number) {
@@ -140,6 +149,11 @@ class Engine {
     const v = new Voice(ctx, out, note, vel, t.params, ctx.currentTime);
     if (s.pitchBend) v.bend(s.pitchBend * 2);
     this.voices.set(key, v);
+  }
+
+  /** Per-note aftertouch from the trackpad helper. No-op for drums (one-shots). */
+  aftertouch(trackIdx: number, note: number, amount: number) {
+    this.voices.get(`${trackIdx}:${note}`)?.pressure(amount);
   }
 
   noteOff(trackIdx: number, note: number) {

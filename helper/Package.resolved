@@ -1,0 +1,15 @@
+{
+  "originHash" : "237a67d36ae86dfc01e6cdd827e5b17e2f7757be7b1193cc21eeac2083d9b8ed",
+  "pins" : [
+    {
+      "identity" : "openmultitouchsupport",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Kyome22/OpenMultitouchSupport.git",
+      "state" : {
+        "revision" : "d7ec2276bea98711530dc610eb05563e9e1ce342",
+        "version" : "3.0.3"
+      }
+    }
+  ],
+  "version" : 3
+}

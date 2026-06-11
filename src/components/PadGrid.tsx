@@ -1,5 +1,6 @@
 import { useCallback, useEffect } from 'react';
 import { engine } from '../audio/engine';
+import { initTrackpad, onTouchFrame, pressureNorm, trackpadVelocity } from '../input/trackpad';
 import { usePush } from '../state/store';
 import { DRUM_NAMES, RATE_STEPS, SCALES } from '../types';
 
@@ -82,7 +83,7 @@ function keyHint(mode: 'note' | 'drum' | 'session', row: number, col: number): s
 
 // keys currently held -> what they triggered (so keyup releases the right note
 // even if octave/scale/track changed while held)
-const activeKeys = new Map<string, { idx: number; note: number }>();
+const activeKeys = new Map<string, { idx: number; note: number; track: number }>();
 
 function togglePlay() {
   const st = usePush.getState();
@@ -148,8 +149,8 @@ function useKeyboardPads() {
         const note = 36 + padIdx;
         const idx = 100 + padIdx;
         usePush.setState({ selectedDrumPad: padIdx });
-        activeKeys.set(e.code, { idx, note });
-        startNote(idx, note, KEY_VEL);
+        activeKeys.set(e.code, { idx, note, track: st.selected });
+        startNote(idx, note, trackpadVelocity() ?? KEY_VEL);
         return;
       }
 
@@ -157,8 +158,8 @@ function useKeyboardPads() {
       const row = cell.row + (shifted ? 0 : 4);
       const idx = row * 8 + cell.col;
       const note = padNote(row, cell.col, st.scaleIndex, st.root, st.octave, st.layout);
-      activeKeys.set(e.code, { idx, note });
-      startNote(idx, note, KEY_VEL);
+      activeKeys.set(e.code, { idx, note, track: st.selected });
+      startNote(idx, note, trackpadVelocity() ?? KEY_VEL);
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -173,10 +174,27 @@ function useKeyboardPads() {
       activeKeys.clear();
     };
 
+    // Trackpad helper: per-finger pressure -> poly aftertouch on held key-notes.
+    // Touches are paired with held notes in arrival order (first finger down
+    // drives the first key still held); when there are fewer fingers than held
+    // notes, the last finger's pressure applies to the remainder (mono fallback).
+    initTrackpad();
+    const offTouches = onTouchFrame((touches) => {
+      if (activeKeys.size === 0 || touches.length === 0) return;
+      const sorted = touches.slice().sort((a, b) => a.id - b.id);
+      let i = 0;
+      activeKeys.forEach(({ note, track }) => {
+        const t = sorted[Math.min(i, sorted.length - 1)];
+        engine.aftertouch(track, note, pressureNorm(t.p));
+        i++;
+      });
+    });
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', releaseAll);
     return () => {
+      offTouches();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', releaseAll);
