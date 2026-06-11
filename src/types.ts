@@ -1,6 +1,58 @@
 export type TrackKind = 'drum' | 'synth';
 export type Mode = 'note' | 'drum' | 'session';
 
+/* ===== Devices (manual §4.2) ===== */
+export type DeviceKind = 'instrument' | 'drum_rack' | 'audio_effect' | 'midi_effect';
+
+export interface Device {
+  id: number;
+  name: string;       // e.g. 'Drift', 'Reverb'
+  kind: DeviceKind;
+  muted: boolean;     // §4.2 — Mute + display button; params gray out
+  preset?: string;    // loaded preset name (drives Hot-Swap category)
+  fx: number[];       // 8 generic 0..1 params for effect devices
+}
+
+/** Parameter tab names per device kind — §4.2 "Device Parameter Tabs". */
+export const DEVICE_TABS: Record<DeviceKind, string[]> = {
+  instrument: ['Main', 'Oscillator', 'Filter', 'Envelopes', 'LFO', 'Fixed Mod', 'Custom Mod', 'Global'],
+  drum_rack: ['Main', 'Pads', 'Sends', 'Global'],
+  audio_effect: ['Main', 'Global'],
+  midi_effect: ['Main', 'Global'],
+};
+
+/** Per-effect encoder labels (generic 8-knob page). */
+export const EFFECT_PARAM_LABELS: Record<string, string[]> = {
+  'Reverb': ['Predelay', 'Size', 'Decay', 'Stereo', 'Low Cut', 'Hi Cut', 'Diffusion', 'Dry/Wet'],
+  'Delay': ['L Time', 'R Time', 'Link', 'Feedback', 'Filter Fr', 'Filter W', 'Ping Pong', 'Dry/Wet'],
+  'Chorus-Ensemble': ['Mode', 'Rate', 'Amount', 'Width', 'Offset', 'Feedback', 'HPF', 'Dry/Wet'],
+  'Corpus': ['Type', 'Tune', 'Decay', 'Material', 'Radius', 'Bright', 'Inharm', 'Dry/Wet'],
+  'EQ Eight': ['Band 1', 'Band 2', 'Band 3', 'Band 4', 'Band 5', 'Band 6', 'Band 7', 'Gain'],
+  'Compressor': ['Threshold', 'Ratio', 'Attack', 'Release', 'Knee', 'Lookahead', 'Makeup', 'Dry/Wet'],
+  'Saturator': ['Drive', 'Type', 'Color', 'Depth', 'Freq', 'Width', 'Output', 'Dry/Wet'],
+  'Phaser-Flanger': ['Mode', 'Rate', 'Amount', 'Notches', 'Center', 'Spread', 'Feedback', 'Dry/Wet'],
+  'Arpeggiator': ['Style', 'Rate', 'Gate', 'Offset', 'Steps', 'Distance', 'Velocity', 'Hold'],
+  'Chord': ['Shift 1', 'Shift 2', 'Shift 3', 'Shift 4', 'Shift 5', 'Shift 6', 'Vel 1', 'Vel 2'],
+  'Scale': ['Base', 'Transpose', 'Range', 'Lowest', 'Fold', '—', '—', '—'],
+  'Pitch': ['Pitch', 'Range', 'Lowest', '—', '—', '—', '—', '—'],
+  'Velocity': ['Drive', 'Compand', 'Random', 'Out Hi', 'Out Low', 'Range', 'Lowest', 'Mode'],
+  'Random': ['Chance', 'Choices', 'Scale', 'Sign', '—', '—', '—', '—'],
+  'Note Length': ['Trigger', 'Length', 'Gate', 'On/Off', '—', '—', '—', '—'],
+};
+
+/** Track-color palette laid out on the 8x8 pads — §4.2.2 "Track Color Options".
+ *  '' = unlit pad. Row 0 = top row of the grid. */
+export const COLOR_PADS: string[] = (() => {
+  const top = ['#00e436', '#0fa848', '#0db13b', '#00c45c', '#0b8a64', '#00cf8f', '#00c4b5', '#0382ab'];
+  const left = ['#7ddf1e', '#dcc308', '#e8e002', '#9a5a05', '#6e2604', '#f50f0f'];
+  const right = ['#0473dd', '#5b2bcb', '#016a72', '#5f6ee8', '#a73bf7', '#f553e1'];
+  const bottom = ['#fb6000', '#d90e0e', '#fb5e3c', '', '', '#fb0e47', '#fb3da3', '#9c4467'];
+  const grid: string[] = [...top];
+  for (let r = 0; r < 6; r++) grid.push(left[r], '', '', '', '', '', '', right[r]);
+  grid.push(...bottom);
+  return grid;
+})();
+
 export interface SynthParams {
   oscMix: number;      // 0..1 (osc1/osc2 mix)
   table: number;       // wavetable index
@@ -34,6 +86,10 @@ export interface Track {
   solo: boolean;
   clips: Clip[];
   playingClip: number; // -1 none
+  devices: Device[];        // §4.2 device chain (MIDI fx → instrument → audio fx)
+  selectedDevice: number;   // index into devices
+  frozen: boolean;          // §4.2.2 Freeze
+  groupId: number | null;   // §4.2.2 Group
 }
 
 export const TABLES = ['Basics', 'Squarely', 'Saw Stack', 'Formant', 'Glass', 'Digital'] as const;

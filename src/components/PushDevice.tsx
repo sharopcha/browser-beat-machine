@@ -1,13 +1,14 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { engine } from '../audio/engine';
-import { usePush } from '../state/store';
+import { insertRange, usePush } from '../state/store';
 import type { SynthParams } from '../types';
-import { KITS, LAYOUTS, REPEAT_RATES, SCALES, TABLES } from '../types';
+import { LAYOUTS, REPEAT_RATES, SCALES } from '../types';
 import DisplayScreen from './DisplayScreen';
 import PadGrid from './PadGrid';
 import { Encoder, JogWheel, Knob, PushButton } from './controls';
 
 const PARAM_KEYS: (keyof SynthParams)[] = ['oscMix', 'table', 'position', 'filterType', 'freq', 'res', 'modTime', 'modAmt'];
+
 
 function TouchStrip() {
   const ref = useRef<HTMLDivElement>(null);
@@ -100,11 +101,41 @@ export default function PushDevice() {
   const deviceRef = useRef<HTMLDivElement>(null);
   const scale = useFitScale(deviceRef);
 
+  const device = t.devices[t.selectedDevice];
+  const deviceIsFx = device && (device.kind === 'audio_effect' || device.kind === 'midi_effect');
+  // Baseline for the "hold device button + turn encoder" move gesture (§4.2).
+  const moveBase = useRef<number | null>(null);
+  // Accumulator for jog-wheel browsing.
+  const jogAcc = useRef(0);
+
   const setParamRel = (key: keyof SynthParams, d: number) => {
     const v = t.params[key];
     if (key === 'table') s.setParam(key, Math.min(5, Math.max(0, v + (d > 0 ? 1 : -1))));
     else if (key === 'filterType') s.setParam(key, Math.min(2, Math.max(0, v + (d > 0 ? 1 : -1))));
     else s.setParam(key, v + d);
+  };
+
+  // Encoder absolute-value handler for column i (instrument param or effect param),
+  // intercepted by the §4.2 "hold device button + turn encoder" move gesture.
+  const onEncoder = (i: number, v: number) => {
+    const st = usePush.getState();
+    if (st.heldDeviceBtn != null) {
+      if (moveBase.current == null) moveBase.current = v;
+      if (v - moveBase.current > 0.2) { st.moveDevice(st.heldDeviceBtn, 1); moveBase.current = v; }
+      else if (moveBase.current - v > 0.2) { st.moveDevice(st.heldDeviceBtn, -1); moveBase.current = v; }
+      return;
+    }
+    if (deviceIsFx) { s.setDeviceParam(i, v); return; }
+    const k = PARAM_KEYS[i];
+    if (k === 'table') s.setParam(k, Math.round(v * 5));
+    else if (k === 'filterType') s.setParam(k, Math.round(v * 2));
+    else s.setParam(k, v);
+  };
+
+  const encoderValue = (i: number) => {
+    if (deviceIsFx) return device.fx[i];
+    const k = PARAM_KEYS[i];
+    return k === 'table' ? t.params.table / 5 : k === 'filterType' ? t.params.filterType / 2 : t.params[k];
   };
 
   const togglePlay = () => {
@@ -126,14 +157,12 @@ export default function PushDevice() {
         {/* ===== TOP: encoders ===== */}
         <div className="row encoders">
           <div className="enc-spacer" />
-          {PARAM_KEYS.map((k) => (
+          {PARAM_KEYS.map((k, i) => (
             <Encoder
               key={k}
-              label={k}
-              value={k === 'table' ? t.params.table / 5 : k === 'filterType' ? t.params.filterType / 2 : t.params[k]}
-              onChange={(v) =>
-                k === 'table' ? s.setParam(k, Math.round(v * 5)) : k === 'filterType' ? s.setParam(k, Math.round(v * 2)) : s.setParam(k, v)
-              }
+              label={deviceIsFx ? `fx ${i + 1}` : k}
+              value={encoderValue(i)}
+              onChange={(v) => onEncoder(i, v)}
             />
           ))}
           <div className="enc-spacer right" />
@@ -148,14 +177,36 @@ export default function PushDevice() {
             <PushButton icon={<IconUser />} title="User" onClick={() => s.showMessage('User mode')} />
           </div>
           <div className="disp-btns">
-            {PARAM_KEYS.map((k, i) => (
-              <button
-                key={k}
-                className={`disp-btn ${i === 2 ? 'lit' : ''}`}
-                title={`Select ${k}`}
-                onClick={() => s.showMessage(`Param: ${k}`)}
-              />
-            ))}
+            {/* §4.2 — display buttons above the device names */}
+            {Array.from({ length: 8 }, (_, i) => {
+              const d = t.devices[i];
+              if (s.pendingDevice) {
+                // choose-position: buttons pick/confirm the insertion slot
+                return (
+                  <button
+                    key={i}
+                    className={`disp-btn ${i === s.pendingPos ? 'lit' : ''}`}
+                    title={i === s.pendingPos ? `Confirm ${s.pendingDevice.name} here` : 'Move here'}
+                    onClick={() => {
+                      if (i === s.pendingPos) { s.confirmPending(); return; }
+                      const [lo, hi] = insertRange(t.devices, s.pendingDevice!.kind);
+                      usePush.setState({ pendingPos: Math.max(lo, Math.min(hi, i)) });
+                    }}
+                  />
+                );
+              }
+              return (
+                <button
+                  key={d ? d.id : `e${i}`}
+                  className={`disp-btn ${d && i === t.selectedDevice ? 'lit' : ''}`}
+                  title={d ? `${d.name} — press: select / param tabs · hold + encoder: move · Mute/Delete held: mute/delete` : ''}
+                  onPointerDown={() => { if (d) { moveBase.current = null; s.holdDeviceBtn(i); } }}
+                  onPointerUp={() => s.holdDeviceBtn(null)}
+                  onPointerLeave={() => usePush.getState().heldDeviceBtn === i && s.holdDeviceBtn(null)}
+                  onClick={() => d && s.pressDeviceBtn(i)}
+                />
+              );
+            })}
           </div>
           <div className="fn-icons right">
             <PushButton icon={<IconCapture />} title="Capture MIDI" onClick={() => s.showMessage('MIDI captured')} />
@@ -184,23 +235,34 @@ export default function PushDevice() {
             <PushButton label="+" className="big-plus" title="Add — enter Browse Mode" active={s.browse} onClick={s.toggleBrowse} />
             <PushButton
               icon={<IconSwap />}
-              title={t.kind === 'drum' ? 'Swap — cycle sample kit' : 'Swap — cycle wavetable'}
-              onClick={() => {
-                if (t.kind === 'drum') {
-                  const n = (s.sampleKit + 1) % KITS.length;
-                  usePush.setState({ sampleKit: n });
-                  engine.loadKit(n);
-                  s.showMessage(`Kit: ${KITS[n].name}`);
-                } else {
-                  const n = (t.params.table + 1) % 6;
-                  s.setParam('table', n);
-                  s.showMessage(`Swapped → ${TABLES[n]}`);
-                }
-              }}
+              title="Swap — Hot-Swap Mode (§4.2.1)"
+              active={s.swap}
+              color="#e832c8"
+              onClick={s.toggleSwap}
             />
             <JogWheel
-              onTurn={(d) => setParamRel('position', d)}
-              onClick={() => s.showMessage('Load')}
+              onTurn={(d) => {
+                const st = usePush.getState();
+                if (st.browse || st.swap) {
+                  jogAcc.current += d;
+                  while (jogAcc.current > 0.12) { st.browseNav('up'); jogAcc.current -= 0.12; }
+                  while (jogAcc.current < -0.12) { st.browseNav('down'); jogAcc.current += 0.12; }
+                  return;
+                }
+                if (st.pendingDevice) {
+                  jogAcc.current += d;
+                  while (jogAcc.current > 0.2) { st.movePending(-1); jogAcc.current -= 0.2; }
+                  while (jogAcc.current < -0.2) { st.movePending(1); jogAcc.current += 0.2; }
+                  return;
+                }
+                setParamRel('position', d);
+              }}
+              onClick={() => {
+                const st = usePush.getState();
+                if (st.browse || st.swap) st.browseNav('enter');
+                else if (st.pendingDevice) st.confirmPending();
+                else s.showMessage('Load');
+              }}
             />
           </div>
         </div>
@@ -210,17 +272,38 @@ export default function PushDevice() {
           <div className="fn-icons">
             <PushButton icon={<IconLock />} title="Lock" active={s.lock} onClick={() => usePush.setState({ lock: !s.lock })} />
             <PushButton icon={<IconStop />} title="Stop Clip" active={s.stopMode} onClick={() => usePush.setState({ stopMode: !s.stopMode })} />
-            <PushButton label="M" title="Mute" active={t.mute} color="#fb923c" onClick={s.toggleMute} />
+            <PushButton
+              label="M"
+              title="Mute — press: mute track · hold + device button: mute device (§4.2)"
+              active={t.mute || s.muteHeld}
+              color="#fb923c"
+              onDown={() => usePush.setState({ muteHeld: true, muteConsumed: false })}
+              onUp={() => {
+                const st = usePush.getState();
+                usePush.setState({ muteHeld: false });
+                if (!st.muteConsumed) st.toggleMute();
+              }}
+            />
             <PushButton label="S" title="Solo" active={t.solo} color="#38bdf8" onClick={s.toggleSolo} />
           </div>
           <div className="disp-btns">
             {s.tracks.map((tr, i) => (
               <button
-                key={tr.name}
-                className={`disp-btn track ${i === s.selected ? 'lit' : ''}`}
+                key={i}
+                className={`disp-btn track ${i === s.selected ? 'lit' : ''} ${s.trackOptions != null && s.groupSel.includes(i) ? 'groupsel' : ''}`}
                 style={{ '--c': tr.color } as React.CSSProperties}
-                title={tr.name}
-                onClick={() => s.selectTrack(i)}
+                title={`${tr.name} — Shift+press: track options (§4.2.2)`}
+                onClick={() => {
+                  const st = usePush.getState();
+                  if (st.shift) {
+                    // §4.2.2 — Shift + lower display button opens track options;
+                    // further Shift+presses select tracks to group
+                    if (st.trackOptions == null) st.openTrackOptions(i);
+                    else usePush.setState({
+                      groupSel: st.groupSel.includes(i) ? st.groupSel.filter((x) => x !== i) : [...st.groupSel, i],
+                    });
+                  } else s.selectTrack(i);
+                }}
               />
             ))}
           </div>
@@ -285,11 +368,11 @@ export default function PushDevice() {
           {/* right column */}
           <div className="right-col">
             <div className="dpad">
-              <PushButton icon={<>▲</>} className="d-up" onClick={() => s.browse ? s.browseNav('up') : usePush.setState({ octave: Math.min(7, s.octave + 1) })} title="Up" />
-              <PushButton icon={<>◀</>} className="d-left" onClick={() => s.browse ? s.browseNav('left') : usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
-              <PushButton icon={<>•</>} className="d-center" onClick={() => s.browse ? s.browseNav('enter') : s.showMessage('Enter')} title="Enter" />
-              <PushButton icon={<>▶</>} className="d-right" onClick={() => s.browse ? s.browseNav('right') : usePush.setState({ root: (s.root + 1) % 12 })} title="Right" />
-              <PushButton icon={<>▼</>} className="d-down" onClick={() => s.browse ? s.browseNav('down') : usePush.setState({ octave: Math.max(0, s.octave - 1) })} title="Down" />
+              <PushButton icon={<>▲</>} className="d-up" onClick={() => (s.browse || s.swap) ? s.browseNav('up') : usePush.setState({ octave: Math.min(7, s.octave + 1) })} title="Up" />
+              <PushButton icon={<>◀</>} className="d-left" onClick={() => (s.browse || s.swap) ? s.browseNav('left') : s.pendingDevice ? s.movePending(-1) : usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
+              <PushButton icon={<>•</>} className="d-center" onClick={() => (s.browse || s.swap) ? s.browseNav('enter') : s.pendingDevice ? s.confirmPending() : s.showMessage('Enter')} title="Enter" />
+              <PushButton icon={<>▶</>} className="d-right" onClick={() => (s.browse || s.swap) ? s.browseNav('right') : s.pendingDevice ? s.movePending(1) : usePush.setState({ root: (s.root + 1) % 12 })} title="Right" />
+              <PushButton icon={<>▼</>} className="d-down" onClick={() => (s.browse || s.swap) ? s.browseNav('down') : usePush.setState({ octave: Math.max(0, s.octave - 1) })} title="Down" />
             </div>
             <div className="rgrid two">
               <PushButton icon={<IconScaleGrid />} label="Scale" className="stack" onClick={() => { const n = (s.scaleIndex + 1) % SCALES.length; usePush.setState({ scaleIndex: n }); s.showMessage(`Scale: ${SCALES[n].name}`); }} />
@@ -301,7 +384,18 @@ export default function PushDevice() {
               <PushButton label={<>Double<br />Loop</>} onClick={s.doubleLoop} />
               <PushButton label="Duplicate" onClick={s.duplicateClip} />
               <PushButton label="Convert" onClick={() => s.showMessage('Converted to new track')} />
-              <PushButton label="Delete" onClick={s.deleteClip} />
+              <PushButton
+                label="Delete"
+                title="Delete — press: delete clip · hold + device button: delete device (§4.2)"
+                active={s.deleteHeld}
+                color="#ef4444"
+                onDown={() => usePush.setState({ deleteHeld: true, deleteConsumed: false })}
+                onUp={() => {
+                  const st = usePush.getState();
+                  usePush.setState({ deleteHeld: false });
+                  if (!st.deleteConsumed) st.deleteClip();
+                }}
+              />
             </div>
             <div className="octave-block">
               <div className="oct-label">Octave</div>

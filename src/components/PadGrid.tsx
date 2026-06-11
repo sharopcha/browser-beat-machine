@@ -2,7 +2,7 @@ import { useCallback, useEffect } from 'react';
 import { engine } from '../audio/engine';
 import { initTrackpad, onTouchFrame, pressureNorm, trackpadVelocity } from '../input/trackpad';
 import { usePush } from '../state/store';
-import { DRUM_NAMES, RATE_STEPS, SCALES } from '../types';
+import { COLOR_PADS, DRUM_NAMES, RATE_STEPS, SCALES } from '../types';
 
 /** Note for pad at row (0=top) col in note mode */
 function padNote(row: number, col: number, scaleIdx: number, root: number, octave: number, layout: number) {
@@ -19,17 +19,23 @@ function padNote(row: number, col: number, scaleIdx: number, root: number, octav
 /* ---------- shared note start/stop (used by pointer + keyboard) ---------- */
 const repeatTimers: Record<number, ReturnType<typeof setInterval>> = {};
 
+/** §4.2 — a muted instrument/drum-rack device silences the sound (track still records). */
+function instrumentMuted(trackIdx: number) {
+  const st = usePush.getState();
+  return st.tracks[trackIdx].devices.some((d) => (d.kind === 'instrument' || d.kind === 'drum_rack') && d.muted);
+}
+
 function startNote(idx: number, note: number, vel: number) {
   const st = usePush.getState();
   const v = st.accent ? 1 : vel;
-  engine.noteOn(st.selected, note, v);
+  if (!instrumentMuted(st.selected)) engine.noteOn(st.selected, note, v);
   st.recordNote(note, v);
   usePush.setState({ heldPads: { ...st.heldPads, [idx]: true } });
   if (st.repeat) {
     const stepDur = (60 / st.bpm / 4) * RATE_STEPS[st.repeatRate] * 1000;
     repeatTimers[idx] = setInterval(() => {
       const cur = usePush.getState();
-      engine.noteOn(cur.selected, note, v);
+      if (!instrumentMuted(cur.selected)) engine.noteOn(cur.selected, note, v);
       cur.recordNote(note, v);
     }, Math.max(40, stepDur));
   }
@@ -114,14 +120,24 @@ function useKeyboardPads() {
         togglePlay();
         return;
       }
-      // Browse Mode: arrows/Enter navigate the display, Escape closes (manual §4.1)
-      if (st.browse) {
+      // §4.2 — choose-position / track-options / hot-swap keyboard handling
+      if (st.pendingDevice) {
+        if (e.key === 'ArrowLeft') { e.preventDefault(); st.movePending(-1); return; }
+        if (e.key === 'ArrowRight') { e.preventDefault(); st.movePending(1); return; }
+        if (e.key === 'Enter') { e.preventDefault(); st.confirmPending(); return; }
+        if (e.key === 'Escape') { e.preventDefault(); usePush.setState({ pendingDevice: null }); return; }
+      }
+      if (st.trackOptions != null && e.key === 'Escape' && !st.renaming) {
+        e.preventDefault(); st.closeTrackOptions(); return;
+      }
+      // Browse / Hot-Swap Mode: arrows/Enter navigate the display, Escape closes
+      if (st.browse || st.swap) {
         if (e.key === 'ArrowUp') { e.preventDefault(); st.browseNav('up'); return; }
         if (e.key === 'ArrowDown') { e.preventDefault(); st.browseNav('down'); return; }
         if (e.key === 'ArrowLeft') { e.preventDefault(); st.browseNav('left'); return; }
         if (e.key === 'ArrowRight') { e.preventDefault(); st.browseNav('right'); return; }
         if (e.key === 'Enter') { e.preventDefault(); st.browseNav('enter'); return; }
-        if (e.key === 'Escape') { e.preventDefault(); usePush.setState({ browse: false, browsePath: [], browseSel: 0 }); return; }
+        if (e.key === 'Escape') { e.preventDefault(); usePush.setState({ browse: false, swap: false, browsePath: [], browseSel: 0 }); return; }
       }
       if (e.key === 'ArrowUp') { e.preventDefault(); usePush.setState({ octave: Math.min(7, st.octave + 1) }); st.showMessage(`Octave ${Math.min(7, st.octave + 1)}`); return; }
       if (e.key === 'ArrowDown') { e.preventDefault(); usePush.setState({ octave: Math.max(0, st.octave - 1) }); st.showMessage(`Octave ${Math.max(0, st.octave - 1)}`); return; }
@@ -222,6 +238,23 @@ export default function PadGrid() {
     const y = (e.clientY - r.top) / r.height;
     return Math.min(1, Math.max(0.2, 1.1 - y));
   }, []);
+
+  // ---------- TRACK COLOR OPTIONS (§4.2.2) ----------
+  if (s.trackOptions != null) {
+    return (
+      <div className="padgrid">
+        {COLOR_PADS.map((c, i) => (
+          <button
+            key={i}
+            className={`pad colorpad ${c ? '' : 'off'}`}
+            style={c ? ({ background: c, boxShadow: `0 0 10px ${c}66` } as React.CSSProperties) : undefined}
+            title={c ? 'Set track color' : undefined}
+            onPointerDown={() => c && s.setTrackColor(c)}
+          />
+        ))}
+      </div>
+    );
+  }
 
   // ---------- SESSION MODE ----------
   if (s.mode === 'session') {

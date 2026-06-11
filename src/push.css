@@ -169,6 +169,77 @@ body {
 .b-dot { width: 4px; height: 4px; border-radius: 50%; background: #e63333; flex: none; margin-right: -3px; }
 .b-name { overflow: hidden; text-overflow: ellipsis; }
 
+/* ===== §4.2 device tabs / parameter tabs ===== */
+.disp-devtabs { display: flex; gap: 2px; min-width: 0; overflow: hidden; }
+.disp-devtab {
+  background: transparent; border: none; cursor: pointer;
+  color: #9aa39b; font-size: 10px; font-weight: 600;
+  padding: 2px 10px; border-radius: 2px; white-space: nowrap;
+}
+.disp-devtab.sel { background: var(--tc, #2563eb); color: #0b0d0b; }
+.disp-devtab.muted { color: #565c57; }
+.disp-devtab.sel.muted { background: #d8d8d8; color: #3a3a3a; }
+.disp-devtab.empty { color: #565c57; font-weight: 400; cursor: default; }
+
+.disp-paramtabs { display: flex; gap: 2px; background: #000; border-radius: 2px; padding: 2px; }
+.disp-ptab {
+  flex: 1; background: transparent; border: none; cursor: pointer;
+  color: #2fbf71; font-size: 10px; font-weight: 600; padding: 3px 4px;
+  border-radius: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  text-align: left;
+}
+.disp-ptab.sel { background: #2fbf71; color: #0b0d0b; }
+
+.disp-params.gray .disp-value, .disp-params.gray .disp-label { color: #777e84; }
+.disp-params.gray .disp-knob path { stroke: #777e84 !important; }
+.disp-visuals.gray { opacity: .55; filter: grayscale(1); }
+.disp-kit { color: #56606e; font-size: 9.5px; margin-left: auto; align-self: flex-start; }
+
+/* ===== §4.2 choose the position of a new device ===== */
+.display.choosepos { justify-content: flex-start; gap: 14px; }
+.cp-chain { display: flex; gap: 8px; }
+.cp-dev {
+  background: transparent; border: none; cursor: pointer;
+  color: #2fbf71; font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 2px;
+  white-space: nowrap;
+}
+.cp-dev.pending { background: #f3f3f3; color: #0a0a0a; }
+.cp-text { color: #e8e8e8; font-size: 26px; font-weight: 300; margin-top: auto; margin-bottom: 18px; }
+
+/* ===== §4.2.1 Hot-Swap ===== */
+.display.browse.swap .b-back { color: #e832c8; }
+.b-loads { display: flex; gap: 18px; justify-content: flex-end; }
+.b-load {
+  background: none; border: none; cursor: pointer;
+  color: #e8e8e8; font-size: 10.5px; padding: 0;
+}
+.b-load:hover { color: #fff; text-shadow: 0 0 6px rgba(255,255,255,.5); }
+
+/* ===== §4.2.2 Track Options ===== */
+.display.trackopts { justify-content: flex-start; gap: 8px; }
+.to-bar { display: flex; gap: 2px; background: #000; border-radius: 2px; padding: 2px; }
+.to-opt {
+  background: transparent; border: none; cursor: pointer;
+  color: #7ee787; font-size: 10.5px; font-weight: 600; padding: 3px 10px; border-radius: 2px;
+  text-align: left;
+}
+.to-opt:hover { background: #15241a; }
+.to-opt.dim { color: #4a5350; }
+.to-opt.close { margin-left: auto; color: #9aa39b; }
+.to-name { font-size: 30px; font-weight: 300; letter-spacing: .35em; margin-top: 10px; }
+.to-rename {
+  background: #f3f3f3; color: #0a0a0a; border: none; border-radius: 2px;
+  font-size: 16px; padding: 3px 8px; margin-top: 12px; width: 220px; outline: none;
+}
+.to-hint { color: #4a5350; font-size: 9px; margin-top: auto; }
+.disp-track.groupsel { outline: 1px solid #7ee787; outline-offset: -1px; }
+.disp-btn.track.groupsel { outline: 2px solid #7ee787; }
+
+/* §4.2.2 track color pads */
+.pad.colorpad { border-radius: 4px; }
+.pad.colorpad.off { background: #0a0a0a; box-shadow: inset 0 0 8px rgba(0,0,0,.9); cursor: default; }
+.pad.colorpad:not(.off):hover { filter: brightness(1.25); }
+
 /* ===== main section ===== */
 .main { display: flex; gap: 12px; margin-top: 6px; }
 

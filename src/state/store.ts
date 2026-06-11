@@ -1,6 +1,22 @@
 import { create } from 'zustand';
-import type { Clip, Mode, SynthParams, Track } from '../types';
-import { nodeAtPath } from './browseTree';
+import type { Clip, Device, DeviceKind, Mode, SynthParams, Track } from '../types';
+import { KITS } from '../types';
+import { nodeAtPath, pathToNames, trailNames, type BNode } from './browseTree';
+
+let nextDeviceId = 1;
+export const mkDevice = (name: string, kind: DeviceKind, preset?: string): Device => ({
+  id: nextDeviceId++, name, kind, muted: false, preset,
+  fx: [0.25, 0.5, 0.5, 0.5, 0.3, 0.7, 0.4, 0.5],
+});
+
+/** Valid insert positions for a new device in a chain — §4.2:
+ *  MIDI effects go before the instrument, audio effects after. */
+export function insertRange(devices: Device[], kind: DeviceKind): [number, number] {
+  const inst = devices.findIndex((d) => d.kind === 'instrument' || d.kind === 'drum_rack');
+  if (kind === 'midi_effect') return [0, inst < 0 ? devices.length : inst];
+  if (kind === 'audio_effect') return [inst < 0 ? 0 : inst + 1, devices.length];
+  return [0, devices.length];
+}
 
 const emptyClip = (): Clip => ({ exists: false, notes: [], length: 32 });
 
@@ -23,6 +39,12 @@ const mkTrack = (name: string, color: string, kind: Track['kind'], params: Parti
   name, color, kind, params: mkParams(params), volume: 0.8, mute: false, solo: false,
   clips: [clip0 ?? emptyClip(), ...Array.from({ length: 7 }, emptyClip)],
   playingClip: -1,
+  devices: kind === 'drum'
+    ? [mkDevice('Drum Rack', 'drum_rack')]
+    : [mkDevice('Wavetable', 'instrument', name)],
+  selectedDevice: 0,
+  frozen: false,
+  groupId: null,
 });
 
 const initTracks: Track[] = [
@@ -85,11 +107,47 @@ export interface PushState {
   lastTap: number;
   undoStack: { tracks: Track[] }[];
 
+  /* ===== §4.2 Working with Devices and Tracks ===== */
+  deviceTabsOpen: boolean;      // parameter-tab row visible (display btn above device name)
+  deviceTab: number;            // selected parameter tab
+  muteHeld: boolean;            // Mute button held → device buttons mute devices
+  deleteHeld: boolean;          // Delete button held → device buttons delete devices
+  muteConsumed: boolean;        // a device action happened while held (skip normal action on release)
+  deleteConsumed: boolean;
+  heldDeviceBtn: number | null; // device display button held → encoders move the device
+  swap: boolean;                // §4.2.1 Hot-Swap Mode
+  preview: boolean;             // Hot-Swap preview toggle
+  pendingDevice: { name: string; kind: DeviceKind } | null; // "Choose the position of …"
+  pendingPos: number;
+  trackOptions: number | null;  // §4.2.2 — track index whose options are open
+  renaming: boolean;
+  groupSel: number[];           // Shift-selected tracks for grouping
+
   set: (p: Partial<PushState>) => void;
   setParam: (key: keyof SynthParams, value: number) => void;
   selectTrack: (i: number) => void;
   toggleMute: () => void;
   toggleSolo: () => void;
+  /* §4.2 actions */
+  pressDeviceBtn: (i: number) => void;
+  holdDeviceBtn: (i: number | null) => void;
+  toggleDeviceMute: (i: number) => void;
+  deleteDevice: (i: number) => void;
+  moveDevice: (i: number, dir: 1 | -1) => void;
+  setDeviceParam: (slot: number, value: number) => void;
+  loadBrowseItem: (node: BNode, path: number[]) => void;
+  movePending: (dir: 1 | -1) => void;
+  confirmPending: () => void;
+  toggleSwap: () => void;
+  swapLoad: (dir?: 1 | -1) => void;
+  openTrackOptions: (i: number) => void;
+  closeTrackOptions: () => void;
+  renameTrack: (name: string) => void;
+  groupTracks: () => void;
+  ungroupTrack: () => void;
+  freezeTrack: () => void;
+  bounceTrack: () => void;
+  setTrackColor: (c: string) => void;
   toggleStep: (trackIdx: number, note: number, step: number, vel?: number) => void;
   recordNote: (note: number, vel: number) => void;
   launchClip: (t: number, scene: number) => void;
@@ -146,6 +204,21 @@ export const usePush = create<PushState>((set, get) => ({
   lastTap: 0,
   undoStack: [],
 
+  deviceTabsOpen: false,
+  deviceTab: 0,
+  muteHeld: false,
+  deleteHeld: false,
+  muteConsumed: false,
+  deleteConsumed: false,
+  heldDeviceBtn: null,
+  swap: false,
+  preview: false,
+  pendingDevice: null,
+  pendingPos: 0,
+  trackOptions: null,
+  renaming: false,
+  groupSel: [],
+
   set: (p) => set(p),
 
   setParam: (key, value) =>
@@ -165,6 +238,11 @@ export const usePush = create<PushState>((set, get) => ({
     set((s) => ({
       selected: i,
       mode: s.mode === 'session' ? 'session' : s.tracks[i].kind === 'drum' ? 'drum' : 'note',
+      deviceTabsOpen: false,
+      deviceTab: 0,
+      swap: false,
+      trackOptions: null,
+      renaming: false,
     })),
 
   toggleMute: () =>
@@ -351,17 +429,17 @@ export const usePush = create<PushState>((set, get) => ({
     msgTimer = setTimeout(() => set({ message: null }), 1800);
   },
 
-  toggleBrowse: () => set((s) => ({ browse: !s.browse, browsePath: [], browseSel: 0 })),
+  toggleBrowse: () => set((s) => ({ browse: !s.browse, swap: false, browsePath: [], browseSel: 0, pendingDevice: null })),
 
   browseNav: (dir) => {
     const s = get();
-    if (!s.browse) return;
+    if (!s.browse && !s.swap) return;
     const items = nodeAtPath(s.browsePath).children ?? [];
     const sel = s.browseSel;
     if (dir === 'up') set({ browseSel: Math.max(0, sel - 1) });
     else if (dir === 'down') set({ browseSel: Math.min(items.length - 1, sel + 1) });
     else if (dir === 'left') {
-      if (s.browsePath.length === 0) set({ browse: false });
+      if (s.browsePath.length === 0) set({ browse: false, swap: false });
       else set({
         browsePath: s.browsePath.slice(0, -1),
         browseSel: s.browsePath[s.browsePath.length - 1] ?? 0,
@@ -371,9 +449,312 @@ export const usePush = create<PushState>((set, get) => ({
       if (!n) return;
       if (n.children?.length) set({ browsePath: [...s.browsePath, sel], browseSel: 0 });
       else if (dir === 'enter') {
-        get().showMessage(`Loaded ${n.name}`);
-        set({ browse: false, browsePath: [], browseSel: 0 });
+        if (s.swap) get().swapLoad();
+        else get().loadBrowseItem(n, [...s.browsePath, sel]);
       }
     }
+  },
+
+  /* ===== §4.2 Working with Devices and Tracks ===== */
+
+  // Press the display button above a device's name.
+  pressDeviceBtn: (i) => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    if (i >= t.devices.length) return;
+    if (s.deleteHeld) { get().deleteDevice(i); set({ deleteConsumed: true }); return; }
+    if (s.muteHeld) { get().toggleDeviceMute(i); set({ muteConsumed: true }); return; }
+    if (s.swap) { set({ swap: false, browsePath: [], browseSel: 0 }); return; } // exit Hot-Swap
+    if (i === t.selectedDevice) {
+      set({ deviceTabsOpen: !s.deviceTabsOpen, deviceTab: 0 }); // show parameter tabs
+    } else {
+      const tracks = s.tracks.slice();
+      tracks[s.selected] = { ...t, selectedDevice: i };
+      set({ tracks, deviceTabsOpen: false, deviceTab: 0 });
+    }
+  },
+
+  holdDeviceBtn: (i) => set({ heldDeviceBtn: i }),
+
+  toggleDeviceMute: (i) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const d = t.devices[i];
+      if (!d) return {};
+      t.devices = t.devices.slice();
+      t.devices[i] = { ...d, muted: !d.muted };
+      tracks[s.selected] = t;
+      get().showMessage(`${d.name} ${d.muted ? 'unmuted' : 'muted'}`);
+      return { tracks };
+    }),
+
+  deleteDevice: (i) => {
+    get().pushUndo();
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const d = t.devices[i];
+      if (!d) return {};
+      t.devices = t.devices.filter((_, j) => j !== i);
+      t.selectedDevice = Math.max(0, Math.min(t.selectedDevice, t.devices.length - 1));
+      tracks[s.selected] = t;
+      get().showMessage(`${d.name} deleted`);
+      return { tracks, deviceTabsOpen: false };
+    });
+  },
+
+  // Hold the device's display button and turn any encoder — §4.2 move an effect.
+  moveDevice: (i, dir) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const d = t.devices[i];
+      if (!d || (d.kind !== 'audio_effect' && d.kind !== 'midi_effect')) return {};
+      const j = i + dir;
+      const [lo, hi] = insertRange(t.devices.filter((_, k) => k !== i), d.kind);
+      const target = Math.max(lo, Math.min(hi, j));
+      if (target === i || j < 0 || j >= t.devices.length) return {};
+      const devs = t.devices.slice();
+      devs.splice(i, 1);
+      devs.splice(target, 0, d);
+      t.devices = devs;
+      if (t.selectedDevice === i) t.selectedDevice = target;
+      tracks[s.selected] = t;
+      return { tracks, heldDeviceBtn: target };
+    }),
+
+  setDeviceParam: (slot, value) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const i = t.selectedDevice;
+      const d = t.devices[i];
+      if (!d) return {};
+      t.devices = t.devices.slice();
+      const fx = d.fx.slice();
+      fx[slot] = Math.min(1, Math.max(0, value));
+      t.devices[i] = { ...d, fx };
+      tracks[s.selected] = t;
+      return { tracks };
+    }),
+
+  // Load a leaf picked in Browse Mode (manual §4.1/§4.2).
+  loadBrowseItem: (node, path) => {
+    const s = get();
+    const names = trailNames(path);
+    const t = s.tracks[s.selected];
+    const close = { browse: false as const, browsePath: [], browseSel: 0 };
+
+    const isAudioFx = names.includes('Audio Effects');
+    const isMidiFx = names.includes('MIDI Effects');
+    if (isAudioFx || isMidiFx) {
+      const kind: DeviceKind = isAudioFx ? 'audio_effect' : 'midi_effect';
+      // §4.2 — MIDI fx default before the instrument, audio fx after;
+      // then let the user choose the exact position in the chain.
+      const [, hi] = insertRange(t.devices, kind);
+      set({ ...close, pendingDevice: { name: node.name, kind }, pendingPos: hi, deviceTabsOpen: false });
+      return;
+    }
+
+    if (names.includes('Drums')) {
+      const ki = KITS.findIndex((k) => k.name === node.name);
+      if (ki >= 0 && t.kind === 'drum') {
+        set({ ...close, sampleKit: ki });
+        void import('../audio/engine').then((m) => m.engine.loadKit(ki)); // avoid circular import
+        get().showMessage(`Loaded ${node.name}`);
+        return;
+      }
+    }
+
+    // Instruments / Sounds / Collections → replace the track's instrument
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const tr = { ...tracks[st.selected] };
+      const instName = names.includes('Instruments') && names.length >= 2 ? names[names.indexOf('Instruments') + 1] ?? node.name : node.name;
+      const inst = mkDevice(
+        names.includes('Drift') ? 'Drift' : instName,
+        tr.kind === 'drum' ? 'drum_rack' : 'instrument',
+        node.name,
+      );
+      const idx = tr.devices.findIndex((d) => d.kind === 'instrument' || d.kind === 'drum_rack');
+      tr.devices = tr.devices.slice();
+      if (idx >= 0) tr.devices[idx] = inst; else tr.devices.unshift(inst);
+      tr.selectedDevice = Math.max(0, idx);
+      tracks[st.selected] = tr;
+      return { tracks, ...close };
+    });
+    get().showMessage(`Loaded ${node.name}`);
+  },
+
+  movePending: (dir) =>
+    set((s) => {
+      if (!s.pendingDevice) return {};
+      const [lo, hi] = insertRange(s.tracks[s.selected].devices, s.pendingDevice.kind);
+      return { pendingPos: Math.max(lo, Math.min(hi, s.pendingPos + dir)) };
+    }),
+
+  confirmPending: () => {
+    const s = get();
+    if (!s.pendingDevice) return;
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const t = { ...tracks[st.selected] };
+      const devs = t.devices.slice();
+      devs.splice(st.pendingPos, 0, mkDevice(st.pendingDevice!.name, st.pendingDevice!.kind));
+      t.devices = devs;
+      t.selectedDevice = st.pendingPos;
+      tracks[st.selected] = t;
+      return { tracks, pendingDevice: null };
+    });
+    get().showMessage(`${s.pendingDevice.name} added`);
+  },
+
+  /* ===== §4.2.1 Hot-Swap Mode ===== */
+
+  toggleSwap: () => {
+    const s = get();
+    if (s.swap) { set({ swap: false, browsePath: [], browseSel: 0 }); return; }
+    const t = s.tracks[s.selected];
+    const d = t.devices[t.selectedDevice];
+    // Open the browser at the category the device came from.
+    let path: number[];
+    if (!d) path = [];
+    else if (d.kind === 'drum_rack') path = pathToNames('Device', 'Drums');
+    else if (d.kind === 'audio_effect') path = pathToNames('Device', 'Audio Effects');
+    else if (d.kind === 'midi_effect') path = pathToNames('Device', 'MIDI Effects');
+    else if (d.name === 'Drift') path = pathToNames('Device', 'Instruments', 'Drift', 'Bass');
+    else path = pathToNames('Device', 'Instruments');
+    // highlight the current preset/device if it is in the list
+    const items = nodeAtPath(path).children ?? [];
+    const sel = Math.max(0, items.findIndex((n) => n.name === (d?.preset ?? d?.name)));
+    set({ swap: true, browse: false, browsePath: path, browseSel: sel, deviceTabsOpen: false, pendingDevice: null });
+  },
+
+  // Load the selected (or next/previous) item without leaving Hot-Swap — §4.2.1.
+  swapLoad: (dir) => {
+    const s = get();
+    if (!s.swap) return;
+    const items = nodeAtPath(s.browsePath).children ?? [];
+    let sel = s.browseSel;
+    if (dir) sel = Math.max(0, Math.min(items.length - 1, sel + dir));
+    const n = items[sel];
+    if (!n) return;
+    if (n.children?.length) { set({ browsePath: [...s.browsePath, sel], browseSel: 0 }); return; }
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const t = { ...tracks[st.selected] };
+      const i = t.selectedDevice;
+      const d = t.devices[i];
+      if (!d) return {};
+      t.devices = t.devices.slice();
+      const isDrift = trailNames(st.browsePath).includes('Drift');
+      t.devices[i] = { ...d, name: isDrift ? 'Drift' : d.kind === 'audio_effect' || d.kind === 'midi_effect' ? n.name : d.name, preset: n.name };
+      tracks[st.selected] = t;
+      return { tracks, browseSel: sel };
+    });
+    // hot-swapping a Drum Rack kit also loads the samples
+    const d = get().tracks[get().selected].devices[get().tracks[get().selected].selectedDevice];
+    if (d?.kind === 'drum_rack') {
+      const ki = KITS.findIndex((k) => k.name === n.name);
+      if (ki >= 0) {
+        set({ sampleKit: ki });
+        void import('../audio/engine').then((m) => m.engine.loadKit(ki));
+      }
+    }
+    get().showMessage(`Loaded ${n.name}`);
+  },
+
+  /* ===== §4.2.2 Track Options ===== */
+
+  openTrackOptions: (i) =>
+    set((s) => ({
+      trackOptions: i,
+      groupSel: s.groupSel.includes(i) ? s.groupSel : [...s.groupSel, i],
+      renaming: false,
+      browse: false, swap: false, pendingDevice: null, deviceTabsOpen: false,
+    })),
+
+  closeTrackOptions: () => set({ trackOptions: null, groupSel: [], renaming: false }),
+
+  renameTrack: (name) => {
+    const s = get();
+    if (s.trackOptions == null || !name.trim()) { set({ renaming: false }); return; }
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.trackOptions!] = { ...tracks[st.trackOptions!], name: name.trim() };
+      return { tracks, renaming: false };
+    });
+    get().showMessage(`Renamed to ${name.trim()}`);
+  },
+
+  groupTracks: () => {
+    const s = get();
+    if (s.groupSel.length < 2) { get().showMessage('Hold Shift and select more tracks to group'); return; }
+    get().pushUndo();
+    const gid = Date.now();
+    set((st) => {
+      const tracks = st.tracks.map((t, i) => (st.groupSel.includes(i) ? { ...t, groupId: gid } : t));
+      return { tracks, trackOptions: null, groupSel: [] };
+    });
+    get().showMessage(`Grouped ${s.groupSel.length} tracks`);
+  },
+
+  ungroupTrack: () => {
+    const s = get();
+    if (s.trackOptions == null) return;
+    const gid = s.tracks[s.trackOptions].groupId;
+    if (gid == null) return;
+    get().pushUndo();
+    set((st) => ({
+      tracks: st.tracks.map((t) => (t.groupId === gid ? { ...t, groupId: null } : t)),
+      trackOptions: null, groupSel: [],
+    }));
+    get().showMessage('Ungrouped');
+  },
+
+  freezeTrack: () => {
+    const s = get();
+    if (s.trackOptions == null) return;
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const t = tracks[st.trackOptions!];
+      tracks[st.trackOptions!] = { ...t, frozen: !t.frozen };
+      get().showMessage(t.frozen ? 'Track unfrozen' : 'Track frozen');
+      return { tracks, trackOptions: null, groupSel: [] };
+    });
+  },
+
+  bounceTrack: () => {
+    const s = get();
+    if (s.trackOptions == null) return;
+    const t = s.tracks[s.trackOptions];
+    if (!t.frozen) { get().showMessage('Freeze the track before flattening'); return; }
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const tr = { ...tracks[st.trackOptions!] };
+      tr.frozen = false;
+      tr.devices = []; // §4.2.2 Flatten replaces clips and devices with samples
+      tr.selectedDevice = 0;
+      tracks[st.trackOptions!] = tr;
+      return { tracks, trackOptions: null, groupSel: [] };
+    });
+    get().showMessage('Track flattened');
+  },
+
+  setTrackColor: (c) => {
+    const s = get();
+    if (s.trackOptions == null) return;
+    get().pushUndo();
+    set((st) => {
+      const tracks = st.tracks.slice();
+      tracks[st.trackOptions!] = { ...tracks[st.trackOptions!], color: c };
+      return { tracks };
+    });
   },
 }));
