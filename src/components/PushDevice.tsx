@@ -2,7 +2,8 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { engine } from '../audio/engine';
 import { flatDevices, insertRange, usePush } from '../state/store';
 import type { SynthParams } from '../types';
-import { isRack, LAYOUTS, REPEAT_RATES, SCALES } from '../types';
+import { isRack, LAYOUTS, PAD_FX_DEFAULT, REPEAT_RATES, SCALES, STEP_SIZES, TICK } from '../types';
+import { pageSteps16 } from '../state/store';
 import DisplayScreen from './DisplayScreen';
 import PadGrid from './PadGrid';
 import { Encoder, JogWheel, Knob, PushButton } from './controls';
@@ -74,6 +75,82 @@ function TouchStrip() {
   );
 }
 
+/** §6.1 — Page ◀▶: step through (and lock) sequencer pages on drum tracks. */
+function pageNav(dir: 1 | -1) {
+  const st = usePush.getState();
+  const t = st.tracks[st.selected];
+  if (t.kind !== 'drum' || st.mode === 'session') { st.showMessage(dir > 0 ? 'Page right' : 'Page left'); return; }
+  const ci = t.playingClip >= 0 ? t.playingClip : 0;
+  const pages = Math.max(1, Math.ceil(t.clips[ci].length / pageSteps16(st)));
+  const cur = st.pageLock ?? 0;
+  const n = Math.max(0, Math.min(pages - 1, cur + dir));
+  usePush.setState({ pageLock: n });
+  st.showMessage(`Page ${n + 1}/${pages}`);
+}
+
+/** Octave ▲▼ — §6.1: on drum tracks move the 16-pad window (Shift = one row). */
+function octaveNav(dir: 1 | -1) {
+  const st = usePush.getState();
+  const t = st.tracks[st.selected];
+  if (t.kind === 'drum' && st.mode !== 'session') {
+    const max = Math.max(0, st.padCount() - 16);
+    const nb = Math.max(0, Math.min(max, st.drumBase + dir * (st.shift ? 4 : 16)));
+    usePush.setState({ drumBase: nb });
+    st.showMessage(`Pads ${nb + 1}–${nb + 16}`);
+    return;
+  }
+  const n = Math.max(0, Math.min(7, st.octave + dir));
+  usePush.setState({ octave: n });
+  st.showMessage(`Octave ${n}`);
+}
+
+/** Layout button — §6.1–6.3: press cycles drum layouts, hold = momentary
+ *  alternate area, Shift+press locks it. Note tracks keep 4ths/3rds/Sequential. */
+function LayoutButton() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+  const downAt = useRef(0);
+  const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isDrum = t.kind === 'drum' && s.mode !== 'session';
+  return (
+    <PushButton
+      icon={<IconLayout />}
+      label="Layout"
+      className="stack"
+      active={isDrum && (s.layoutAlt || s.layoutLocked)}
+      title={isDrum
+        ? 'Layout — press: cycle Loop Selector / 16 Velocities / 64 Pads · hold: momentary alternate · Shift+press: lock (§6.1–6.3)'
+        : 'Layout — cycle note layouts'}
+      onDown={() => {
+        if (!isDrum) return;
+        downAt.current = performance.now();
+        holdTimer.current = setTimeout(() => usePush.setState({ layoutAlt: true }), 280);
+      }}
+      onUp={() => {
+        if (!isDrum) return;
+        if (holdTimer.current) clearTimeout(holdTimer.current);
+        usePush.setState({ layoutAlt: false });
+      }}
+      onClick={() => {
+        const st = usePush.getState();
+        if (!isDrum) {
+          const n = (st.layout + 1) % 3;
+          usePush.setState({ layout: n });
+          st.showMessage(`Layout: ${LAYOUTS[n]}`);
+          return;
+        }
+        if (performance.now() - downAt.current > 280) return; // it was a hold
+        if (st.shift || st.layoutLocked) {
+          usePush.setState({ layoutLocked: !st.layoutLocked });
+          st.showMessage(st.layoutLocked ? 'Layout unlocked' : 'Alternate controls locked');
+          return;
+        }
+        st.cycleDrumLayout();
+      }}
+    />
+  );
+}
+
 /** Scale the device so it always fits (and fills) the viewport — no scrolling. */
 function useFitScale(ref: React.RefObject<HTMLDivElement | null>) {
   const [scale, setScale] = useState(1);
@@ -139,6 +216,22 @@ export default function PushDevice() {
       if (i === 2) usePush.setState({ setSortBy: v > 0.5 ? 'name' : 'date' });
       return;
     }
+    // §6.4.1 — Choke (encoder 1) / Transpose (encoder 2) for the selected pad
+    if (st.padOptsOpen && t.kind === 'drum') {
+      if (i === 0) st.setPadCfg(st.selectedDrumPad, { choke: Math.round(v * 8) || undefined });
+      else if (i === 1) st.setPadCfg(st.selectedDrumPad, { transpose: Math.round(v * 96) - 48 });
+      return;
+    }
+    // §6.1 Clip View — encoders 1/2/3 nudge / set length / set velocity of the held note
+    if (st.clipView && st.clipNoteSel != null) {
+      const ci = t.playingClip >= 0 ? t.playingClip : 0;
+      const n = t.clips[ci].notes[st.clipNoteSel];
+      if (!n) return;
+      if (i === 0) st.updateClipNote(st.clipNoteSel, { step: Math.round(v * t.clips[ci].length / TICK) * TICK });
+      else if (i === 1) st.updateClipNote(st.clipNoteSel, { len: 0.25 + v * 7.75 });
+      else if (i === 2) st.updateClipNote(st.clipNoteSel, { vel: v });
+      return;
+    }
     if (st.heldDeviceBtn != null) {
       if (moveBase.current == null) moveBase.current = v;
       if (v - moveBase.current > 0.2) { st.moveDevice(st.heldDeviceBtn, 1); moveBase.current = v; }
@@ -154,6 +247,13 @@ export default function PushDevice() {
       return;
     }
     if (st.macroMap) return; // values not editable while mapping
+    // §6.4 — pad selected in Device View: encoders edit the pad's Simpler page
+    if (t.kind === 'drum' && st.padDeviceSel && !st.padOptsOpen) {
+      const fx = (t.pads?.[st.selectedDrumPad]?.fx ?? PAD_FX_DEFAULT).slice();
+      fx[i] = Math.min(1, Math.max(0, v));
+      st.setPadCfg(st.selectedDrumPad, { fx });
+      return;
+    }
     if (deviceIsRack && !drumPadDev) { s.setMacro(st.macroBank * 8 + i, v); return; } // §4.3.1 macros
     if (deviceIsFx || drumPadDev) { s.setDeviceParam(i, v); return; }
     const k = PARAM_KEYS[i];
@@ -163,6 +263,13 @@ export default function PushDevice() {
   };
 
   const encoderValue = (i: number) => {
+    if (t.kind === 'drum' && s.padDeviceSel && !s.padOptsOpen) {
+      return (t.pads?.[s.selectedDrumPad]?.fx ?? PAD_FX_DEFAULT)[i];
+    }
+    if (t.kind === 'drum' && s.padDeviceSel && s.padOptsOpen) {
+      const cfg = t.pads?.[s.selectedDrumPad] ?? {};
+      return i === 0 ? (cfg.choke ?? 0) / 8 : i === 1 ? ((cfg.transpose ?? 0) + 48) / 96 : 0;
+    }
     if (deviceIsRack && !drumPadDev) return device?.macros?.[s.macroBank * 8 + i]?.value ?? 0;
     if (drumPadDev) return drumPadDev.fx[i];
     if (deviceIsFx) return device.fx[i];
@@ -264,7 +371,12 @@ export default function PushDevice() {
           <div className="fn-icons right">
             <PushButton icon={<IconCapture />} title="Capture MIDI" onClick={() => s.showMessage('MIDI captured')} />
             <PushButton icon={<IconMix />} title="Mix" onClick={() => s.showMessage('Mix view')} />
-            <PushButton icon={<IconClip />} title="Clip" onClick={() => s.showMessage('Clip view')} />
+            <PushButton
+              icon={<IconClip />}
+              title="Clip — Clip View (§6.1)"
+              active={s.clipView}
+              onClick={() => usePush.setState({ clipView: !s.clipView, clipNoteSel: null, browse: false, swap: false, padSwap: false, setsOpen: false })}
+            />
             <PushButton
               icon={<IconSession />}
               title="Session · hold + New: create a new Set (§5.1)"
@@ -318,6 +430,13 @@ export default function PushDevice() {
                   while (jogAcc.current < -0.12) { usePush.setState({ setsSel: Math.min(count - 1, st.setsSel + 1) }); jogAcc.current += 0.12; }
                   return;
                 }
+                if (st.padSwap) { // §6.4 — scroll the per-pad sound list
+                  jogAcc.current += d;
+                  const count = st.padCount();
+                  while (jogAcc.current > 0.12) { usePush.setState({ padSwapSel: (st.padSwapSel - 1 + count) % count }); jogAcc.current -= 0.12; }
+                  while (jogAcc.current < -0.12) { usePush.setState({ padSwapSel: (st.padSwapSel + 1) % count }); jogAcc.current += 0.12; }
+                  return;
+                }
                 if (st.browse || st.swap) {
                   jogAcc.current += d;
                   while (jogAcc.current > 0.12) { st.browseNav('up'); jogAcc.current -= 0.12; }
@@ -348,7 +467,8 @@ export default function PushDevice() {
                   if (sv) st.openSet(sv.id); // §5.1.4 — press the jog wheel to load
                   return;
                 }
-                if (st.browse || st.swap) st.browseNav('enter');
+                if (st.padSwap) st.padSwapLoad(); // §6.4
+                else if (st.browse || st.swap) st.browseNav('enter');
                 else if (st.pendingDevice) st.confirmPending();
                 else if (deviceIsRack && !drumPadDev) {
                   // §4.3.1 — press the jog wheel to run the selected Rack option
@@ -379,7 +499,18 @@ export default function PushDevice() {
                 if (!st.muteConsumed) st.toggleMute();
               }}
             />
-            <PushButton label="S" title="Solo" active={t.solo} color="#38bdf8" onClick={s.toggleSolo} />
+            <PushButton
+              label="S"
+              title="Solo — press: solo track · hold + tap drum pad: solo that sound (§6.5)"
+              active={t.solo || s.soloHeld}
+              color="#38bdf8"
+              onDown={() => usePush.setState({ soloHeld: true, soloConsumed: false })}
+              onUp={() => {
+                const st = usePush.getState();
+                usePush.setState({ soloHeld: false });
+                if (!st.soloConsumed) st.toggleSolo();
+              }}
+            />
           </div>
           <div className="disp-btns">
             {s.tracks.map((tr, i) => (
@@ -450,16 +581,22 @@ export default function PushDevice() {
 
           <PadGrid />
 
-          {/* repeat-rate column */}
+          {/* Scenes column — §6.5: step size on drum tracks · repeat rate elsewhere */}
           <div className="rate-col">
-            {REPEAT_RATES.map((r, i) => (
+            {(t.kind === 'drum' && s.mode !== 'session' ? STEP_SIZES : REPEAT_RATES).map((r, i) => (
               <PushButton
                 key={r}
                 label={r}
                 className="rate"
-                active={s.repeatRate === i && s.repeat}
-                color="#facc15"
-                onClick={() => usePush.setState({ repeatRate: i, repeat: true })}
+                active={t.kind === 'drum' && s.mode !== 'session' ? s.stepSize === i : s.repeatRate === i && s.repeat}
+                color={t.kind === 'drum' && s.mode !== 'session' ? '#22c55e' : '#facc15'}
+                title={t.kind === 'drum' && s.mode !== 'session' ? `Step size ${r} (§6.5)` : `Repeat ${r}`}
+                onClick={() => {
+                  if (t.kind === 'drum' && s.mode !== 'session') {
+                    usePush.setState({ stepSize: i, pageLock: null });
+                    s.showMessage(`Step size ${r}`);
+                  } else usePush.setState({ repeatRate: i, repeat: true });
+                }}
               />
             ))}
           </div>
@@ -467,12 +604,13 @@ export default function PushDevice() {
           {/* right column */}
           <div className="right-col">
             <div className="dpad">
-              <PushButton icon={<>▲</>} className="d-up" onClick={() => s.setsOpen ? usePush.setState({ setsSel: Math.max(0, s.setsSel - 1) }) : (s.browse || s.swap) ? s.browseNav('up') : usePush.setState({ octave: Math.min(7, s.octave + 1) })} title="Up" />
-              <PushButton icon={<>◀</>} className="d-left" onClick={() => s.fileCtx ? s.closeFileCtx() : s.setsOpen ? s.toggleSets() : (s.browse || s.swap) ? s.browseNav('left') : s.pendingDevice ? s.movePending(-1) : usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
+              <PushButton icon={<>▲</>} className="d-up" onClick={() => s.padSwap ? usePush.setState({ padSwapSel: (s.padSwapSel - 1 + s.padCount()) % s.padCount() }) : s.setsOpen ? usePush.setState({ setsSel: Math.max(0, s.setsSel - 1) }) : (s.browse || s.swap) ? s.browseNav('up') : octaveNav(1)} title="Up" />
+              <PushButton icon={<>◀</>} className="d-left" onClick={() => s.padSwap ? usePush.setState({ padSwap: false }) : s.fileCtx ? s.closeFileCtx() : s.setsOpen ? s.toggleSets() : (s.browse || s.swap) ? s.browseNav('left') : s.pendingDevice ? s.movePending(-1) : (s.drumPadsOpen && t.kind === 'drum') ? usePush.setState({ selectedDrumPad: Math.max(0, s.selectedDrumPad - 1) }) : usePush.setState({ root: (s.root + 11) % 12 })} title="Left" />
               <PushButton
                 icon={<>•</>}
                 className="d-center"
                 onClick={() => {
+                  if (s.padSwap) { s.padSwapLoad(); return; } // §6.4
                   if (s.fileCtx) { s.confirmDeleteFile(); return; } // §5.3 — center = Delete
                   if (s.setsOpen) { const sv = s.sortedSets()[s.setsSel]; if (sv) s.openSet(sv.id); return; }
                   if (s.browse || s.swap) { s.browseNav('enter'); return; }
@@ -485,6 +623,12 @@ export default function PushDevice() {
                 icon={<>▶</>}
                 className="d-right"
                 onClick={() => {
+                  if (s.padSwap) { usePush.setState({ padSwapSel: (s.padSwapSel + 1) % s.padCount() }); return; }
+                  // §6.4 — expanded Drum Rack: ◀▶ steps through the pads
+                  if (s.drumPadsOpen && t.kind === 'drum' && !s.browse && !s.swap && !s.setsOpen) {
+                    usePush.setState({ selectedDrumPad: Math.min(s.padCount() - 1, s.selectedDrumPad + 1) });
+                    return;
+                  }
                   // §5.3 — nudge right on a Set shows its Delete/Rename menu
                   if (s.setsOpen) {
                     const sv = s.sortedSets()[s.setsSel];
@@ -499,11 +643,11 @@ export default function PushDevice() {
                 }}
                 title="Right"
               />
-              <PushButton icon={<>▼</>} className="d-down" onClick={() => s.setsOpen ? usePush.setState({ setsSel: Math.min(s.sets.length - 1, s.setsSel + 1) }) : (s.browse || s.swap) ? s.browseNav('down') : usePush.setState({ octave: Math.max(0, s.octave - 1) })} title="Down" />
+              <PushButton icon={<>▼</>} className="d-down" onClick={() => s.padSwap ? usePush.setState({ padSwapSel: (s.padSwapSel + 1) % s.padCount() }) : s.setsOpen ? usePush.setState({ setsSel: Math.min(s.sets.length - 1, s.setsSel + 1) }) : (s.browse || s.swap) ? s.browseNav('down') : octaveNav(-1)} title="Down" />
             </div>
             <div className="rgrid two">
               <PushButton icon={<IconScaleGrid />} label="Scale" className="stack" onClick={() => { const n = (s.scaleIndex + 1) % SCALES.length; usePush.setState({ scaleIndex: n }); s.showMessage(`Scale: ${SCALES[n].name}`); }} />
-              <PushButton icon={<IconLayout />} label="Layout" className="stack" onClick={() => { const n = (s.layout + 1) % 3; usePush.setState({ layout: n }); s.showMessage(`Layout: ${LAYOUTS[n]}`); }} />
+              <LayoutButton />
             </div>
             <div className="rgrid two">
               <PushButton label="Repeat" active={s.repeat} color="#facc15" onClick={() => usePush.setState({ repeat: !s.repeat })} />
@@ -513,10 +657,10 @@ export default function PushDevice() {
                 label="Duplicate"
                 title="Duplicate clip · hold + Save: save Set as a new Project (§5.1.3)"
                 active={s.duplicateHeld}
-                onDown={() => usePush.setState({ duplicateHeld: true, duplicateConsumed: false })}
+                onDown={() => usePush.setState({ duplicateHeld: true, duplicateConsumed: false, duplicateSrc: null, dupPageSrc: null })}
                 onUp={() => {
                   const st = usePush.getState();
-                  usePush.setState({ duplicateHeld: false });
+                  usePush.setState({ duplicateHeld: false, duplicateSrc: null, dupPageSrc: null });
                   if (!st.duplicateConsumed) st.duplicateClip();
                 }}
               />
@@ -542,12 +686,12 @@ export default function PushDevice() {
             <div className="octave-block">
               <div className="oct-label">Octave</div>
               <div className="rgrid two tight">
-                <PushButton label="Page ◀" className="dim-btn" onClick={() => s.showMessage('Page left')} />
-                <PushButton icon={<>▲</>} onClick={() => { const n = Math.min(7, s.octave + 1); usePush.setState({ octave: n }); s.showMessage(`Octave ${n}`); }} />
+                <PushButton label="Page ◀" className="dim-btn" title="Previous sequencer page (§6.1)" onClick={() => pageNav(-1)} />
+                <PushButton icon={<>▲</>} title="Octave up · drum: pads +16 (Shift: +row) (§6.1)" onClick={() => octaveNav(1)} />
               </div>
               <div className="rgrid two tight">
-                <PushButton icon={<>▼</>} onClick={() => { const n = Math.max(0, s.octave - 1); usePush.setState({ octave: n }); s.showMessage(`Octave ${n}`); }} />
-                <PushButton label="Page ▶" className="dim-btn" onClick={() => s.showMessage('Page right')} />
+                <PushButton icon={<>▼</>} title="Octave down · drum: pads −16 (Shift: −row) (§6.1)" onClick={() => octaveNav(-1)} />
+                <PushButton label="Page ▶" className="dim-btn" title="Next sequencer page (§6.1)" onClick={() => pageNav(1)} />
               </div>
               <div className="oct-label">Octave</div>
             </div>
