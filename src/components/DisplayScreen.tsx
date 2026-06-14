@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { engine } from '../audio/engine';
 import { flatDevices, insertRange, macroName, usePush } from '../state/store';
 import { nodeAtPath, pathToNames, type BNode } from '../state/browseTree';
 import { packDef } from '../state/library';
 import {
   DEVICE_TABS, EFFECT_PARAM_LABELS, FILTER_TYPES, isRack, KITS, NOTE_NAMES,
-  RACK_ICONS, SCALES, SIMPLER_LABELS, TABLES,
+  PAD_FX_DEFAULT, RACK_ICONS, SCALES, SIMPLER_LABELS, TABLES,
 } from '../types';
 
 /* ===== Browse Mode (manual §4.1) + Hot-Swap Mode (§4.2.1) ===== */
@@ -623,6 +624,195 @@ function SetsScreen() {
   );
 }
 
+/* =====================================================================
+   §6 Playing and Programming Beats — screens
+   ===================================================================== */
+
+/** §6.4 — waveform of the selected pad's sample (drawn from the decoded AudioBuffer). */
+function PadWaveform({ trackIdx, padIdx, color }: { trackIdx: number; padIdx: number; color: string }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const kit = usePush((s) => s.sampleKit);
+  const pack = usePush((s) => s.activePack);
+  const loading = usePush((s) => s.kitLoading);
+  useEffect(() => {
+    const c = ref.current!;
+    const ctx = c.getContext('2d')!;
+    const W = c.width, H = c.height;
+    ctx.clearRect(0, 0, W, H);
+    const buf = engine.bufferForPad(trackIdx, padIdx);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    if (!buf) {
+      // synthesized sound — no sample to draw
+      ctx.globalAlpha = 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, H / 2);
+      ctx.lineTo(W, H / 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = color;
+      ctx.font = '9px sans-serif';
+      ctx.fillText('synthesized', 6, H / 2 - 6);
+      return;
+    }
+    const data = buf.getChannelData(0);
+    const per = Math.max(1, Math.floor(data.length / W));
+    ctx.beginPath();
+    for (let x = 0; x < W; x++) {
+      let min = 1, max = -1;
+      const start = x * per;
+      for (let i = start; i < Math.min(start + per, data.length); i += 8) {
+        const v = data[i];
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+      ctx.moveTo(x, H / 2 + min * H * 0.48);
+      ctx.lineTo(x, H / 2 + max * H * 0.48 + 0.5);
+    }
+    ctx.stroke();
+    // start/end markers like the hardware display
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(6, 0); ctx.lineTo(0, 6); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(W, 0); ctx.lineTo(W - 6, 0); ctx.lineTo(W, 6); ctx.fill();
+  }, [trackIdx, padIdx, color, kit, pack, loading]);
+  return <canvas ref={ref} width={430} height={64} className="disp-canvas wave" />;
+}
+
+/** §6.4.1 — Choke ("None 1 2 3…", encoder 1) and Transpose ("−5 st", encoder 2). */
+function ChokeTransposeCells({ choke, transpose }: { choke: number; transpose: number }) {
+  const s = usePush();
+  return (
+    <>
+      <div className="disp-cell choke">
+        <div className="disp-label">Choke</div>
+        <div className="ct-row">
+          {['None', '1', '2', '3', '4', '5', '6', '7', '8'].map((c, i) => (
+            <button
+              key={c}
+              className={`ct-val ${choke === i ? 'sel' : ''}`}
+              onClick={() => s.setPadCfg(s.selectedDrumPad, { choke: i || undefined })}
+            >
+              {c}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="disp-cell">
+        <div className="disp-label">Transpose</div>
+        <div className="disp-value">{transpose}<span className="disp-unit"> st</span></div>
+        <KnobArc value={(transpose + 48) / 96} color="var(--tc)" />
+      </div>
+      {Array.from({ length: 6 }, (_, i) => <div className="disp-cell" key={i} />)}
+    </>
+  );
+}
+
+/** §6.4 — per-pad Hot-Swap: list of sounds for the selected pad (pad flashes on the grid). */
+function PadSwapScreen() {
+  const s = usePush();
+  const count = s.padCount();
+  const names = Array.from({ length: count }, (_, i) => s.padName(i));
+  const cols: string[][] = [];
+  for (let i = 0; i < names.length; i += ROWS_PER_COL) cols.push(names.slice(i, i + ROWS_PER_COL));
+  const close = () => usePush.setState({ padSwap: false });
+
+  return (
+    <div className="display browse swap" style={{ '--tc': '#e832c8' } as CSSProperties}>
+      {s.message && <div className="disp-message">{s.message}</div>}
+      <div className="b-head">
+        <button className="b-back" onClick={close}>‹ {s.padName(s.selectedDrumPad)}</button>
+        <span className="b-check dim">▢ Pad Hot-Swap</span>
+        <span className="b-loads">
+          <button className="b-load" onClick={() => s.padSwapLoad(-1)} title="Load Previous">↰ Load</button>
+          <button className="b-load" onClick={() => s.padSwapLoad(1)} title="Load Next">Load ↱</button>
+        </span>
+      </div>
+      <div className="b-body">
+        {cols.map((col, ci) => (
+          <div className="b-col" key={ci}>
+            {col.map((n, ri) => {
+              const i = ci * ROWS_PER_COL + ri;
+              const isSel = i === s.padSwapSel;
+              return (
+                <button
+                  key={i}
+                  className={`b-item ${isSel ? 'sel' : ''}`}
+                  onClick={() => { usePush.setState({ padSwapSel: i }); s.padSwapLoad(); }}
+                >
+                  <span className="b-name">{n}</span>
+                  {isSel && <span className="b-chev">⇄</span>}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+      <TrackRow />
+    </div>
+  );
+}
+
+/** §6.1 — Clip View (Clip button): loop info + note timeline; hold a note to edit. */
+function ClipViewScreen() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+  const ci = t.playingClip >= 0 ? t.playingClip : 0;
+  const clip = t.clips[ci];
+  const bbs = (st16: number) => `${Math.floor(st16 / 16) + 1}.${Math.floor((st16 % 16) / 4) + 1}.${Math.floor(st16 % 4) + 1}`;
+  const lanes = [...new Set(clip.notes.map((n) => n.note))].sort((a, b) => b - a);
+  const selNote = s.clipNoteSel != null ? clip.notes[s.clipNoteSel] : undefined;
+  const play16 = s.playing && s.currentStep >= 0 ? ((s.currentStep % clip.length) + clip.length) % clip.length : -1;
+
+  return (
+    <div className="display clipscr" style={{ '--tc': t.color } as CSSProperties}>
+      {s.message && <div className="disp-message">{s.message}</div>}
+      <div className="cv-head">
+        <span className="cv-pill">{s.selected + 1}-{t.name}</span>
+        <span className="cv-flag">■ Loop</span>
+        <span className="cv-flag dim">Crop</span>
+        <span className="cv-edit">Edit ⠿</span>
+      </div>
+      <div className="cv-info">
+        <span><span className="disp-label">Zoom</span><span className="cv-zoombar" /></span>
+        <span><span className="disp-label">Loop Position</span><span className="disp-value sm">1.1.1</span></span>
+        <span><span className="disp-label">Loop Length</span><span className="disp-value sm">{bbs(clip.length - 1).split('.')[0]}.0.0</span></span>
+        <span><span className="disp-label">Start Offset</span><span className="disp-value sm">1.1.1</span></span>
+        {selNote && (
+          <span className="cv-notesel">
+            <span className="disp-label">Nudge</span><span className="disp-value sm">{bbs(selNote.step)}</span>
+            <span className="disp-label">Length</span><span className="disp-value sm">{(selNote.len ?? 1).toFixed(2)}</span>
+            <span className="disp-label">Velocity</span><span className="disp-value sm">{Math.round(selNote.vel * 127)}</span>
+          </span>
+        )}
+      </div>
+      <div className="cv-lane">
+        {Array.from({ length: Math.ceil(clip.length / 4) }, (_, i) => (
+          <span key={i} className="cv-grid" style={{ left: `${(i * 4 / clip.length) * 100}%` }}>
+            {i % 4 === 0 && i > 0 && <em>{bbs(i * 4)}</em>}
+          </span>
+        ))}
+        {play16 >= 0 && <span className="cv-play" style={{ left: `${(play16 / clip.length) * 100}%` }} />}
+        {clip.notes.map((n, i) => (
+          <button
+            key={i}
+            className={`cv-note ${s.clipNoteSel === i ? 'sel' : ''} ${n.muted ? 'muted' : ''}`}
+            style={{
+              left: `${(n.step / clip.length) * 100}%`,
+              width: `${Math.max(1.2, ((n.len ?? 1) / clip.length) * 100)}%`,
+              top: `${8 + (lanes.indexOf(n.note) / Math.max(1, lanes.length)) * 78}%`,
+              opacity: n.muted ? 0.4 : 0.5 + n.vel * 0.5,
+            }}
+            title={`Note ${n.note} · step ${n.step + 1} · vel ${Math.round(n.vel * 127)} — click to edit (encoders: Nudge/Length/Velocity)`}
+            onClick={() => usePush.setState({ clipNoteSel: s.clipNoteSel === i ? null : i })}
+          />
+        ))}
+        {clip.notes.length === 0 && <span className="cv-empty">No notes — add steps in the sequencer</span>}
+      </div>
+      <TrackRow />
+    </div>
+  );
+}
+
 /* ===== shared bottom track row ===== */
 
 function TrackRow() {
@@ -674,6 +864,8 @@ export default function DisplayScreen() {
     );
   }
   if (s.setsOpen) return <SetsScreen />;
+  if (s.padSwap) return <PadSwapScreen />;   // §6.4
+  if (s.clipView) return <ClipViewScreen />; // §6.1
   if (s.swap) return <BrowseScreen swap />;
   if (s.browse) return <BrowseScreen />;
   if (s.pendingDevice) return <ChoosePositionScreen />;
@@ -732,15 +924,54 @@ export default function DisplayScreen() {
             );
           })}
           {flat.length === 0 && <span className="disp-devtab empty">No devices — press + to add</span>}
+          {/* §6.4 — the selected pad appears as a device with a ▢ icon; pressing its
+              button again toggles params ↔ choke/transpose settings */}
+          {t.kind === 'drum' && device?.kind === 'drum_rack' && (
+            <>
+              <button
+                className={`disp-devtab padtab ${s.padDeviceSel ? 'sel' : ''}`}
+                title="Selected pad — press again: Choke & Transpose (§6.4.1) · Swap: replace only this pad (§6.4)"
+                onClick={() => {
+                  if (s.padDeviceSel) usePush.setState({ padOptsOpen: !s.padOptsOpen });
+                  else usePush.setState({ padDeviceSel: true, padOptsOpen: false });
+                }}
+              >
+                ▢ {s.padName(s.selectedDrumPad)}
+              </button>
+              <span className="disp-devtab simplerlbl">Simpler</span>
+            </>
+          )}
         </span>
         <span className="disp-meta">
           {s.playing ? `▶ ${(s.currentStep % 32) + 1}` : ''}{s.recording ? ' ● ' : ''}
           {SCALES[s.scaleIndex].name} · {NOTE_NAMES[s.root]} · {s.bpm} BPM{s.swing > 0 ? ` · Swing ${Math.round(s.swing * 100)}%` : ''}
         </span>
       </div>
+      {/* §6.4.1 — pad color picking prompt over the pad grid */}
+      {s.padColorPick != null && (
+        <div className="pc-msg">Select a color for: {s.padName(s.padColorPick)}</div>
+      )}
       <div className={grayed ? 'disp-grayed' : undefined} style={{ display: 'contents' }}>
         <div className={`disp-params ${grayed ? 'gray' : ''}`}>
-          {deviceIsRack && !drumPadDev ? (
+          {t.kind === 'drum' && s.padDeviceSel && device?.kind === 'drum_rack' ? (
+            // §6.4 — individual pad in Device View
+            s.padOptsOpen ? (
+              <ChokeTransposeCells
+                choke={t.pads?.[s.selectedDrumPad]?.choke ?? 0}
+                transpose={t.pads?.[s.selectedDrumPad]?.transpose ?? 0}
+              />
+            ) : (
+              SIMPLER_LABELS.map((label, i) => {
+                const fx = t.pads?.[s.selectedDrumPad]?.fx ?? PAD_FX_DEFAULT;
+                const modes = ['One-Shot', 'Classic', 'Slicing'];
+                return label === 'Mode'
+                  ? <ParamCell key={i} label={label} value={modes[Math.round(fx[i] * 2)]} />
+                  : label === 'Transpose'
+                    ? <ParamCell key={i} label={label} value={`${Math.round(fx[i] * 96) - 48}`} unit="st" knob={fx[i]} />
+                    : <ParamCell key={i} label={label} value={`${Math.round(fx[i] * 100)}`} unit="%" knob={fx[i]} />;
+              })
+            )
+          ) : deviceIsRack && !drumPadDev ? (
             // §4.3.1 — Rack parameter bank (8 macros per page)
             Array.from({ length: 8 }, (_, i) => {
               const mi = s.macroBank * 8 + i;
@@ -777,7 +1008,16 @@ export default function DisplayScreen() {
             </>
           )}
         </div>
-        {deviceIsRack && !drumPadDev ? (
+        {t.kind === 'drum' && s.padDeviceSel && device?.kind === 'drum_rack' ? (
+          // §6.4 — sample waveform of the selected pad (like the hardware display)
+          <div className={`disp-visuals ${grayed ? 'gray' : ''}`}>
+            {!s.padOptsOpen && <PadWaveform trackIdx={s.selected} padIdx={s.selectedDrumPad} color={grayed ? '#9aa0a6' : tc} />}
+            <span className="disp-kit">
+              Kit: {s.activePack ? `${packDef(s.activePack)?.name ?? s.activePack} 🗀` : KITS[s.sampleKit].name}
+              {s.kitLoading ? ' …' : ''}
+            </span>
+          </div>
+        ) : deviceIsRack && !drumPadDev ? (
           // §4.3.1.3/4 — Randomize Macros · Add Variation · stored variations
           <div className="rk-row">
             <button className={`rk-opt ${s.rackJogSel === 0 ? 'sel' : ''}`} title="Randomize Macros (§4.3.1.3) — jog wheel: select + press" onClick={s.randomizeMacros}>+ ⚄ Randomize Macros</button>
@@ -838,15 +1078,39 @@ export default function DisplayScreen() {
           <button className="disp-ptab close" onClick={() => usePush.setState({ chainsOpen: false })}>✕</button>
         </div>
       ) : s.drumPadsOpen && device?.kind === 'drum_rack' ? (
-        // §4.3 — expanded Drum Rack: pads along the lower display
-        <div className="disp-paramtabs drumpads">
-          <span className="dp-rack">⠿ {t.name}</span>
-          {(device.chains ?? []).map((c, i) => (
-            <button key={i} className={`disp-ptab ${i === s.drumChainSel ? 'sel' : ''}`} onClick={() => s.selectDrumChain(i)}>
-              {c.name}
-            </button>
-          ))}
-        </div>
+        // §6.4 — expanded Drum Rack: individual pads along the lower display
+        // (D-pad ◀ ▶ steps through pads; press selects without triggering)
+        t.kind === 'drum' ? (
+          <div className="disp-paramtabs drumpads">
+            <span className="dp-rack">⠿ {s.selected + 1}-{t.name}</span>
+            {(() => {
+              const count = s.padCount();
+              const start = Math.max(0, Math.min(s.selectedDrumPad - 3, count - 7));
+              return Array.from({ length: Math.min(7, count) }, (_, k) => {
+                const pi = start + k;
+                return (
+                  <button
+                    key={pi}
+                    className={`disp-ptab ${pi === s.selectedDrumPad ? 'sel' : ''}`}
+                    title={`${s.padName(pi)} — select without triggering (§6.4)`}
+                    onClick={() => usePush.setState({ selectedDrumPad: pi, padDeviceSel: true })}
+                  >
+                    {s.padName(pi)}
+                  </button>
+                );
+              });
+            })()}
+          </div>
+        ) : (
+          <div className="disp-paramtabs drumpads">
+            <span className="dp-rack">⠿ {t.name}</span>
+            {(device.chains ?? []).map((c, i) => (
+              <button key={i} className={`disp-ptab ${i === s.drumChainSel ? 'sel' : ''}`} onClick={() => s.selectDrumChain(i)}>
+                {c.name}
+              </button>
+            ))}
+          </div>
+        )
       ) : s.deviceTabsOpen && device && !deviceIsRack ? (
         // §4.2 Device Parameter Tabs — selected with the lower display buttons
         <div className="disp-paramtabs">

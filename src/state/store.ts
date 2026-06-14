@@ -1,6 +1,13 @@
 import { create } from 'zustand';
-import type { Chain, Clip, Device, DeviceKind, Macro, Mode, SynthParams, Track } from '../types';
-import { isRack, KITS, RACK_NAMES, WAVETABLE_LABELS, EFFECT_PARAM_LABELS } from '../types';
+import type { Chain, Clip, Device, DeviceKind, Macro, Mode, PadCfg, SynthParams, Track } from '../types';
+import { DRUM_LAYOUTS, DRUM_NAMES, isRack, isTripletSize, KITS, RACK_NAMES, STEP_TICKS, WAVETABLE_LABELS, EFFECT_PARAM_LABELS } from '../types';
+
+/** §6.5 — one step pad's length in 16th-note units at the current step size. */
+export const stepLen16 = (s: { stepSize: number }) => STEP_TICKS[s.stepSize] / 6;
+/** §6.1 — steps per sequencer page (triplets disable the right two columns). */
+export const padsPerPage = (s: { stepSize: number }) => (isTripletSize(s.stepSize) ? 12 : 16);
+/** §6.1 — one page's length in 16th-note units. */
+export const pageSteps16 = (s: { stepSize: number }) => padsPerPage(s) * stepLen16(s);
 import { nodeAtPath, pathToNames, trailNames, rebuildPacksNode, rebuildUserLibraryNode, type BNode } from './browseTree';
 import {
   autoSetName, fetchPackIndex, filesFor, haveIndex, loadPackStates, loadPresets, loadSets,
@@ -165,6 +172,7 @@ const mkTrack = (name: string, color: string, kind: Track['kind'], params: Parti
   selectedDevice: 0,
   frozen: false,
   groupId: null,
+  pads: {},
 });
 
 const mkInitTracks = (demos = true): Track[] => initTracksTemplate().map((t) => (
@@ -294,6 +302,28 @@ export interface PushState {
   sessionHeld: boolean;         // §5.1 — hold Session + New = new Set
   browseRev: number;            // bump to re-render after dynamic tree rebuilds
 
+  /* ===== §6 Playing and Programming Beats ===== */
+  drumLayout: number;           // §6.1–6.3 — 0 Loop Selector · 1 16 Velocities · 2 64 Pads
+  layoutAlt: boolean;           // hold Layout → momentary alternate bottom-right area
+  layoutLocked: boolean;        // Shift+Layout → lock the alternate area
+  drumBase: number;             // §6.1 — first sound shown in the 16-pad window (Octave/touch strip)
+  stepSize: number;             // §6.5 — index into STEP_SIZES (Scenes buttons); default 1/16
+  pageLock: number | null;      // §6.1 — single-tap loop-length pad locks the view to a page
+  selVelocity: number;          // §6.2 — velocity (0..1) used when adding steps
+  heldStep: number | null;      // §6.2 — step (16ths) held while choosing a velocity pad
+  soloHeld: boolean;            // §6.5 — hold Solo + tap pad solos that sound
+  soloConsumed: boolean;
+  padColorPick: number | null;  // §6.4.1 — Shift+tap pad → "Select a color for: X"
+  padOptsOpen: boolean;         // §6.4.1 — pad tab toggled to Choke/Transpose view
+  padDeviceSel: boolean;        // §6.4 — ▢ pad selected in Device View (vs whole Rack)
+  padSwap: boolean;             // §6.4 — Hot-Swap only the selected pad (pad flashes)
+  padSwapSel: number;           // highlighted sound in the per-pad swap list
+  clipView: boolean;            // §6.1 — Clip button
+  clipNoteSel: number | null;   // note index selected in Clip View (Nudge/Length/Velocity)
+  duplicateSrc: number | null;  // §6.4.1 — Duplicate-held copy source pad
+  dupPageSrc: number | null;    // §6.5 — Duplicate-held copy source page
+  heldLenPad: number | null;    // §6.1 — held loop-length pad (hold + tap sets the range)
+
   set: (p: Partial<PushState>) => void;
   setParam: (key: keyof SynthParams, value: number) => void;
   selectTrack: (i: number) => void;
@@ -340,6 +370,20 @@ export interface PushState {
   applyVariation: (i: number) => void;
   variationAction: (action: 'rename' | 'delete' | 'overwrite', name?: string) => void;
   toggleStep: (trackIdx: number, note: number, step: number, vel?: number) => void;
+  /* §6 actions */
+  cycleDrumLayout: () => void;
+  setPadCfg: (padIdx: number, patch: Partial<PadCfg>) => void;
+  padName: (padIdx: number) => string;
+  padCount: () => number;
+  deletePadSteps: (padIdx: number) => void;
+  copyPad: (src: number, dst: number) => void;
+  muteStepAt: (note: number, step: number) => void;
+  setStepVelocity: (note: number, step: number, vel: number) => void;
+  clearPage: (page: number) => void;
+  copyPage: (src: number, dst: number) => void;
+  setLoopPages: (fromPage: number, toPage: number) => void;
+  padSwapLoad: (dir?: 1 | -1) => void;
+  updateClipNote: (idx: number, patch: { step?: number; vel?: number; len?: number }) => void;
   recordNote: (note: number, vel: number) => void;
   launchClip: (t: number, scene: number) => void;
   stopClip: (t: number) => void;
@@ -463,6 +507,27 @@ export const usePush = create<PushState>((set, get) => ({
   sessionHeld: false,
   browseRev: 0,
 
+  drumLayout: 0,
+  layoutAlt: false,
+  layoutLocked: false,
+  drumBase: 0,
+  stepSize: 3,
+  pageLock: null,
+  selVelocity: 100 / 127,
+  heldStep: null,
+  soloHeld: false,
+  soloConsumed: false,
+  padColorPick: null,
+  padOptsOpen: false,
+  padDeviceSel: false,
+  padSwap: false,
+  padSwapSel: 0,
+  clipView: false,
+  clipNoteSel: null,
+  duplicateSrc: null,
+  dupPageSrc: null,
+  heldLenPad: null,
+
   set: (p) => set(p),
 
   setParam: (key, value) =>
@@ -490,6 +555,8 @@ export const usePush = create<PushState>((set, get) => ({
       deviceSel: [], chainsOpen: false, drumPadsOpen: false, drumChainSel: null, convertOpen: false,
       touchedEnc: null, macroMap: false, macroSource: null, macroBank: 0, macroEdit: null,
       macroRenaming: false, rackJogSel: 0, variationOpts: null, variationRenaming: false,
+      padColorPick: null, padOptsOpen: false, padDeviceSel: false, padSwap: false,
+      clipView: false, clipNoteSel: null, pageLock: null, drumBase: 0,
     })),
 
   toggleMute: () =>
@@ -506,24 +573,245 @@ export const usePush = create<PushState>((set, get) => ({
       return { tracks };
     }),
 
-  toggleStep: (trackIdx, note, step, vel = 0.8) => {
+  toggleStep: (trackIdx, note, step, vel) => {
     get().pushUndo();
+    let added = false;
     set((s) => {
       const tracks = s.tracks.slice();
       const t = { ...tracks[trackIdx] };
       const ci = t.playingClip >= 0 ? t.playingClip : 0;
       const clip = { ...t.clips[ci] };
-      const idx = clip.notes.findIndex((n) => n.step === step && n.note === note);
+      const q = (x: number) => Math.round(x * 6); // compare in ticks (§6.5 fractional steps)
+      const idx = clip.notes.findIndex((n) => q(n.step) === q(step) && n.note === note);
       clip.notes = clip.notes.slice();
       if (idx >= 0) clip.notes.splice(idx, 1);
-      else clip.notes.push({ step, note, vel: s.accent ? 1 : vel });
+      else {
+        clip.notes.push({ step, note, vel: s.accent ? 1 : vel ?? s.selVelocity });
+        added = true;
+      }
       clip.exists = true;
       t.clips = t.clips.slice();
+      if (t.playingClip < 0) t.playingClip = ci;
       t.clips[ci] = clip;
       tracks[trackIdx] = t;
       return { tracks };
     });
+    // §6.1 — "As soon as a step is added to the sequencer, playback will begin."
+    if (added && !get().playing && get().tracks[trackIdx].kind === 'drum') {
+      void import('../audio/engine').then((m) => m.engine.play());
+    }
   },
+
+  /* =====================================================================
+     §6 Playing and Programming Beats
+     ===================================================================== */
+
+  // §6.1–6.3 — Layout button cycles Loop Selector / 16 Velocities / 64 Pads.
+  cycleDrumLayout: () => {
+    const n = (get().drumLayout + 1) % 3;
+    set({ drumLayout: n, layoutLocked: false, layoutAlt: false });
+    get().showMessage(`Layout: ${DRUM_LAYOUTS[n]}`);
+  },
+
+  setPadCfg: (padIdx, patch) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const pads = { ...(t.pads ?? {}) };
+      pads[padIdx] = { ...pads[padIdx], ...patch };
+      t.pads = pads;
+      tracks[s.selected] = t;
+      return { tracks, dirty: true };
+    }),
+
+  // Name of a drum-pad sound (pack file name when a Pack is active).
+  padName: (padIdx) => {
+    const s = get();
+    const cfg = s.tracks[s.selected].pads?.[padIdx];
+    const idx = cfg?.source ?? padIdx;
+    if (s.activePack) {
+      const names = filesFor(s.activePack).map((f) => f.split('/').pop()?.replace(/\.\w+$/, '') ?? f);
+      if (names.length) return names[idx % names.length];
+    }
+    return idx < 16 ? DRUM_NAMES[idx] : `${DRUM_NAMES[idx % 16]} ${Math.floor(idx / 16) + 1}`;
+  },
+
+  // §6.3 — how many filled pads the current kit provides (64 Pads layout).
+  padCount: () => {
+    const s = get();
+    if (s.activePack) {
+      const n = filesFor(s.activePack).length;
+      if (n) return Math.min(64, n);
+    }
+    return 16;
+  },
+
+  // §6.5 — hold Delete + tap a pad: clear its steps; nothing recorded → clear its devices.
+  deletePadSteps: (padIdx) => {
+    const s = get();
+    const t = s.tracks[s.selected];
+    const ci = t.playingClip >= 0 ? t.playingClip : 0;
+    const note = 36 + padIdx;
+    const has = t.clips[ci].notes.some((n) => n.note === note);
+    get().pushUndo();
+    if (!has) {
+      // §6.5 — "deletes all of the devices from that pad"
+      set((st) => {
+        const tracks = st.tracks.slice();
+        const tr = { ...tracks[st.selected] };
+        const pads = { ...(tr.pads ?? {}) };
+        delete pads[padIdx];
+        tr.pads = pads;
+        tracks[st.selected] = tr;
+        return { tracks };
+      });
+      get().showMessage(`${get().padName(padIdx)} devices deleted`);
+      return;
+    }
+    set((st) => {
+      const tracks = st.tracks.slice();
+      const tr = { ...tracks[st.selected] };
+      const clip = { ...tr.clips[ci] };
+      clip.notes = clip.notes.filter((n) => n.note !== note);
+      tr.clips = tr.clips.slice();
+      tr.clips[ci] = clip;
+      tracks[st.selected] = tr;
+      return { tracks };
+    });
+    get().showMessage(`${get().padName(padIdx)} steps deleted`);
+  },
+
+  // §6.4.1 — Duplicate + source pad + destination pad: copy devices, keep notes.
+  copyPad: (src, dst) => {
+    const s = get();
+    const cfg = s.tracks[s.selected].pads?.[src] ?? {};
+    get().pushUndo();
+    get().setPadCfg(dst, { source: cfg.source ?? src, choke: cfg.choke, transpose: cfg.transpose });
+    get().showMessage(`${get().padName(src)} → pad ${dst + 1}`);
+  },
+
+  // §6.5 — hold Mute + tap a step to mute that note.
+  muteStepAt: (note, step) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const ci = t.playingClip >= 0 ? t.playingClip : 0;
+      const clip = { ...t.clips[ci] };
+      const q = (x: number) => Math.round(x * 6);
+      clip.notes = clip.notes.map((n) =>
+        q(n.step) === q(step) && n.note === note ? { ...n, muted: !n.muted } : n);
+      t.clips = t.clips.slice();
+      t.clips[ci] = clip;
+      tracks[s.selected] = t;
+      return { tracks };
+    }),
+
+  // §6.2 — hold a step then tap a velocity pad to change its velocity.
+  setStepVelocity: (note, step, vel) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const ci = t.playingClip >= 0 ? t.playingClip : 0;
+      const clip = { ...t.clips[ci] };
+      const q = (x: number) => Math.round(x * 6);
+      clip.notes = clip.notes.map((n) =>
+        q(n.step) === q(step) && n.note === note ? { ...n, vel } : n);
+      t.clips = t.clips.slice();
+      t.clips[ci] = clip;
+      tracks[s.selected] = t;
+      return { tracks };
+    }),
+
+  // §6.5 — hold Delete + tap a loop-length pad: remove all steps on that page.
+  clearPage: (page) => {
+    get().pushUndo();
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const ci = t.playingClip >= 0 ? t.playingClip : 0;
+      const clip = { ...t.clips[ci] };
+      const p16 = pageSteps16(s);
+      clip.notes = clip.notes.filter((n) => n.step < page * p16 || n.step >= (page + 1) * p16);
+      t.clips = t.clips.slice();
+      t.clips[ci] = clip;
+      tracks[s.selected] = t;
+      return { tracks };
+    });
+    get().showMessage(`Page ${page + 1} cleared`);
+  },
+
+  // §6.5 — Duplicate + loop-length pads: copy a page of steps onto another (additive).
+  copyPage: (src, dst) => {
+    get().pushUndo();
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const ci = t.playingClip >= 0 ? t.playingClip : 0;
+      const clip = { ...t.clips[ci] };
+      const p16 = pageSteps16(s);
+      const q = (x: number) => Math.round(x * 6);
+      const copies = clip.notes
+        .filter((n) => n.step >= src * p16 && n.step < (src + 1) * p16)
+        .map((n) => ({ ...n, step: n.step - src * p16 + dst * p16 }))
+        .filter((c) => !clip.notes.some((n) => q(n.step) === q(c.step) && n.note === c.note));
+      clip.notes = [...clip.notes, ...copies];
+      t.clips = t.clips.slice();
+      t.clips[ci] = clip;
+      tracks[s.selected] = t;
+      return { tracks };
+    });
+    get().showMessage(`Page ${src + 1} → page ${dst + 1}`);
+  },
+
+  // §6.1 — hold a loop-length pad and tap another to set where the loop ends.
+  setLoopPages: (fromPage, toPage) => {
+    get().pushUndo();
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const ci = t.playingClip >= 0 ? t.playingClip : 0;
+      const p16 = pageSteps16(s);
+      const len = (Math.max(fromPage, toPage) + 1 - Math.min(fromPage, toPage)) * p16;
+      t.clips = t.clips.slice();
+      t.clips[ci] = { ...t.clips[ci], exists: true, length: Math.max(p16, len) };
+      tracks[s.selected] = t;
+      return { tracks, pageLock: null };
+    });
+  },
+
+  // §6.4 — per-pad Hot-Swap: load the highlighted (or next/previous) sound.
+  padSwapLoad: (dir) => {
+    const s = get();
+    if (!s.padSwap) return;
+    const count = s.padCount();
+    let sel = s.padSwapSel;
+    if (dir) sel = (sel + dir + count) % count;
+    get().setPadCfg(s.selectedDrumPad, { source: sel });
+    set({ padSwapSel: sel });
+    get().showMessage(`Loaded ${get().padName(s.selectedDrumPad)}`);
+  },
+
+  // §6.1 Clip View — adjust a held note's Nudge / Length / Velocity.
+  updateClipNote: (idx, patch) =>
+    set((s) => {
+      const tracks = s.tracks.slice();
+      const t = { ...tracks[s.selected] };
+      const ci = t.playingClip >= 0 ? t.playingClip : 0;
+      const clip = { ...t.clips[ci] };
+      const n = clip.notes[idx];
+      if (!n) return {};
+      clip.notes = clip.notes.slice();
+      clip.notes[idx] = {
+        ...n,
+        ...(patch.step != null ? { step: Math.max(0, Math.min(clip.length - 0.01, patch.step)) } : {}),
+        ...(patch.vel != null ? { vel: Math.min(1, Math.max(0.05, patch.vel)) } : {}),
+        ...(patch.len != null ? { len: Math.max(0.25, Math.min(16, patch.len)) } : {}),
+      };
+      t.clips = t.clips.slice();
+      t.clips[ci] = clip;
+      tracks[s.selected] = t;
+      return { tracks };
+    }),
 
   recordNote: (note, vel) =>
     set((s) => {
@@ -734,8 +1022,9 @@ export const usePush = create<PushState>((set, get) => ({
     if (s.swap) { set({ swap: false, browsePath: [], browseSel: 0 }); return; } // exit Hot-Swap
     if (i === t.selectedDevice) {
       if (isRack(e.d)) {
-        // §4.3.1 — Rack display buttons toggle parameter banks (● / ●●)
-        set({ macroBank: s.macroBank === 0 ? 1 : 0, touchedEnc: null });
+        // §4.3.1 — Rack display buttons toggle parameter banks (● / ●●);
+        // §6.4 — also returns focus from an individual pad to the whole Rack
+        set({ macroBank: s.macroBank === 0 ? 1 : 0, touchedEnc: null, padDeviceSel: false, padOptsOpen: false });
       } else {
         set({ deviceTabsOpen: !s.deviceTabsOpen, deviceTab: 0 }); // show parameter tabs
       }
@@ -909,9 +1198,16 @@ export const usePush = create<PushState>((set, get) => ({
 
   toggleSwap: () => {
     const s = get();
+    if (s.padSwap) { set({ padSwap: false }); return; }
     if (s.swap) { set({ swap: false, browsePath: [], browseSel: 0 }); return; }
     const t = s.tracks[s.selected];
     const d = flatDevices(t, s.expandedRacks)[t.selectedDevice]?.d;
+    // §6.4 — an individual pad is selected in Device View → swap only that pad's sound
+    if (d?.kind === 'drum_rack' && s.padDeviceSel && t.kind === 'drum') {
+      const cur = t.pads?.[s.selectedDrumPad]?.source ?? s.selectedDrumPad;
+      set({ padSwap: true, padSwapSel: cur % get().padCount(), swap: false, browse: false, deviceTabsOpen: false });
+      return;
+    }
     // Open the browser at the category the device came from.
     let path: number[];
     if (!d) path = [];
@@ -1411,6 +1707,7 @@ export const usePush = create<PushState>((set, get) => ({
     const sv = get().sets.find((x) => x.id === id);
     if (!sv) return;
     const d = JSON.parse(JSON.stringify(sv.data)) as SetData;
+    d.tracks.forEach((t) => { if (!t.pads) t.pads = {}; }); // older Sets predate §6 pads
     // keep generated device ids unique after restoring snapshots
     const maxId = Math.max(0, ...d.tracks.flatMap((t) => flatAll(t).map((x) => x.id)));
     if (maxId >= nextDeviceId) nextDeviceId = maxId + 1;

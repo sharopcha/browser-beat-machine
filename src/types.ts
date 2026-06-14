@@ -124,9 +124,11 @@ export interface SynthParams {
 }
 
 export interface Note {
-  step: number;
+  step: number; // in 16th-note units; may be fractional in 1/6 increments (1 tick = 1/96 note)
   note: number; // midi
   vel: number;  // 0..1
+  muted?: boolean; // §6.5 — Mute + tap step
+  len?: number;    // display length in 16ths (Clip View editing) — playback is one-shot
 }
 
 export interface Clip {
@@ -134,6 +136,20 @@ export interface Clip {
   notes: Note[];
   length: number; // steps
 }
+
+/** §6.4.1 — per-Drum-Rack-pad configuration. */
+export interface PadCfg {
+  color?: string;     // §6.4.1 Shift+tap pad → custom color
+  mute?: boolean;     // §6.1 — darker track color
+  solo?: boolean;     // §6.1 — dark blue
+  choke?: number;     // §6.4.1 — 0/undefined = None, 1..8
+  transpose?: number; // §6.4.1 — semitones −48..48 (encoder 2)
+  source?: number;    // §6.4/6.4.1 — sound index this pad plays (Duplicate copy / per-pad Hot-Swap)
+  fx?: number[];      // 8 Simpler params (Zoom/Start/End/Fades/Transpose/Gain/Mode) for the pad view
+}
+
+/** Default Simpler values for a drum pad's parameter page. */
+export const PAD_FX_DEFAULT = [0.3, 0, 1, 0.05, 0.05, 0.5, 0.7, 0];
 
 export interface Track {
   name: string;
@@ -149,6 +165,7 @@ export interface Track {
   selectedDevice: number;   // index into devices
   frozen: boolean;          // §4.2.2 Freeze
   groupId: number | null;   // §4.2.2 Group
+  pads: Record<number, PadCfg>; // §6 — per-drum-pad options
 }
 
 export const TABLES = ['Basics', 'Squarely', 'Saw Stack', 'Formant', 'Glass', 'Digital'] as const;
@@ -168,6 +185,22 @@ export const REPEAT_RATES = ['1/32t', '1/32', '1/16t', '1/16', '1/8t', '1/8', '1
 // steps (in 16th-note units) per repeat rate
 export const RATE_STEPS = [1 / 3, 0.5, 2 / 3, 1, 4 / 3, 2, 8 / 3, 4];
 export const LAYOUTS = ['4ths', '3rds', 'Sequential'] as const;
+
+/* ===== §6 Playing and Programming Beats ===== */
+
+/** §6.1–6.3 — Drum Rack pad-grid layouts (Layout button cycles). */
+export const DRUM_LAYOUTS = ['Loop Selector', '16 Velocities', '64 Pads'] as const;
+
+/** §6.5 — step sizes selectable via the Scenes buttons. */
+export const STEP_SIZES = ['1/32t', '1/32', '1/16t', '1/16', '1/8t', '1/8', '1/4t', '1/4'] as const;
+/** Ticks per step at each step size. 1 tick = 1/96 note = 1/6 of a 16th. */
+export const STEP_TICKS = [2, 3, 4, 6, 8, 12, 16, 24] as const;
+/** 1 tick in 16th-note units. */
+export const TICK = 1 / 6;
+export const isTripletSize = (i: number) => i % 2 === 0;
+
+/** §6.2 — the 16 velocity-pad values (bottom row 7..31, top row 103..127). */
+export const VEL16 = Array.from({ length: 16 }, (_, i) => (i + 1) * 8 - 1);
 
 /**
  * Drum sample kits, streamed from the free Tone.js sample CDN

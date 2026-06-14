@@ -1,7 +1,7 @@
 import { packUrls } from '../state/library';
 import { usePush } from '../state/store';
-import type { SynthParams, Track } from '../types';
-import { KITS } from '../types';
+import type { PadCfg, SynthParams, Track } from '../types';
+import { KITS, TICK } from '../types';
 
 const FILTER_MAP: BiquadFilterType[] = ['lowpass', 'highpass', 'bandpass'];
 const freqOf = (v: number) => 20 * Math.pow(900, v); // 20Hz..18kHz
@@ -144,7 +144,7 @@ class Engine {
     const out = this.trackGains[trackIdx];
     out.gain.value = t.volume;
     if (t.kind === 'drum') {
-      this.drum(note, vel, ctx.currentTime, out);
+      this.drum(note, vel, ctx.currentTime, out, trackIdx);
       return;
     }
     const key = `${trackIdx}:${note}`;
@@ -263,19 +263,60 @@ class Engine {
     }
   }
 
-  /** Drum hits — sampled (active kit) or synthesized fallback. note: GM-ish mapping 36..51 */
-  drum(note: number, vel: number, when: number, out: GainNode) {
+  /** §6.4.1 — last gain node per (track, choke group), so a new hit chokes the old one. */
+  private chokeGains = new Map<string, GainNode>();
+
+  /** The decoded sample buffer a drum pad would play, or null (synth fallback) — for waveform views. */
+  bufferForPad(trackIdx: number, padIdx: number): AudioBuffer | null {
+    const s = usePush.getState();
+    const cfg: PadCfg = s.tracks[trackIdx]?.pads?.[padIdx] ?? {};
+    const idx = cfg.source ?? padIdx;
+    if (s.activePack) {
+      const urls = packUrls(s.activePack);
+      if (urls.length) return this.packSampleCache.get(urls[idx % urls.length]) ?? null;
+    }
+    const kit = KITS[s.sampleKit];
+    if (!kit?.base) return null;
+    const bufs = this.sampleCache.get(kit.base);
+    if (!bufs) return null;
+    const files = ['kick', 'kick', 'snare', 'snare', 'hihat', 'hihat', 'hihat', null, 'tom1', 'tom2', 'tom3', null, null, null, 'tom3', null];
+    const f = files[idx % 16];
+    return f ? bufs.get(f) ?? null : null;
+  }
+
+  /** Drum hits — sampled (active kit) or synthesized fallback. note: GM-ish mapping 36.. */
+  drum(note: number, vel: number, when: number, out: GainNode, trackIdx?: number) {
     const ctx = this.ctx!;
     const g = ctx.createGain();
     g.connect(out);
-    const idx = (note - 36 + 16) % 16;
+    const st = usePush.getState();
+    const padIdx = (note - 36 + 64) % 64;
+    const t = trackIdx != null ? st.tracks[trackIdx] : undefined;
+    const cfg: PadCfg = t?.pads?.[padIdx] ?? {};
+    /* §6.1 — per-pad mute / solo */
+    if (t) {
+      if (cfg.mute) return;
+      const anySolo = Object.values(t.pads ?? {}).some((p) => p.solo);
+      if (anySolo && !cfg.solo) return;
+    }
+    /* §6.4/6.4.1 — pad sound redirection (Duplicate copy, per-pad Hot-Swap) + transpose */
+    const idx = (cfg.source ?? padIdx) % 16;
+    const rate = Math.pow(2, (cfg.transpose ?? 0) / 12);
+    /* §6.4.1 — choke group: a new hit silences anything playing in the same group */
+    if (t && cfg.choke) {
+      const key = `${trackIdx}:${cfg.choke}`;
+      const prev = this.chokeGains.get(key);
+      if (prev) prev.gain.setTargetAtTime(0, Math.max(when, ctx.currentTime), 0.012);
+      this.chokeGains.set(key, g);
+    }
     // §5.4 — an installed Pack takes over the drum pads when active
-    const ap = usePush.getState().activePack;
+    const ap = st.activePack;
     if (ap) {
-      const buf = this.packBuffer(packUrls(ap), idx);
+      const buf = this.packBuffer(packUrls(ap), cfg.source ?? padIdx);
       if (buf) {
         const src = ctx.createBufferSource();
         src.buffer = buf;
+        src.playbackRate.value = rate;
         g.gain.setValueAtTime(vel, when);
         src.connect(g);
         src.start(when);
@@ -286,7 +327,7 @@ class Engine {
     if (smp) {
       const src = ctx.createBufferSource();
       src.buffer = smp.buf;
-      src.playbackRate.value = smp.rate;
+      src.playbackRate.value = smp.rate * rate;
       g.gain.setValueAtTime(vel * smp.gain, when);
       src.connect(g);
       src.start(when);
@@ -301,8 +342,8 @@ class Engine {
       case 0: case 1: { // kicks
         const o = ctx.createOscillator();
         o.type = 'sine';
-        o.frequency.setValueAtTime(idx === 0 ? 120 : 90, when);
-        o.frequency.exponentialRampToValueAtTime(35, when + 0.12);
+        o.frequency.setValueAtTime((idx === 0 ? 120 : 90) * rate, when);
+        o.frequency.exponentialRampToValueAtTime(35 * rate, when + 0.12);
         g.gain.setValueAtTime(vel, when);
         g.gain.exponentialRampToValueAtTime(0.001, when + (idx === 0 ? 0.45 : 0.7));
         o.connect(g); o.start(when); o.stop(when + 0.8);
@@ -310,7 +351,7 @@ class Engine {
       }
       case 2: { // snare
         const o = ctx.createOscillator();
-        o.type = 'triangle'; o.frequency.value = 190;
+        o.type = 'triangle'; o.frequency.value = 190 * rate;
         const og = ctx.createGain(); og.gain.setValueAtTime(vel * 0.5, when);
         og.gain.exponentialRampToValueAtTime(0.001, when + 0.12);
         o.connect(og).connect(out); o.start(when); o.stop(when + 0.2);
@@ -354,7 +395,7 @@ class Engine {
       case 8: case 9: case 10: { // toms
         const o = ctx.createOscillator();
         o.type = 'sine';
-        const base = idx === 8 ? 90 : idx === 9 ? 130 : 180;
+        const base = (idx === 8 ? 90 : idx === 9 ? 130 : 180) * rate;
         o.frequency.setValueAtTime(base * 1.6, when);
         o.frequency.exponentialRampToValueAtTime(base, when + 0.1);
         g.gain.setValueAtTime(vel * 0.8, when);
@@ -363,7 +404,7 @@ class Engine {
         break;
       }
       case 11: { // rim
-        const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = 800;
+        const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = 800 * rate;
         g.gain.setValueAtTime(vel * 0.4, when);
         g.gain.exponentialRampToValueAtTime(0.001, when + 0.04);
         o.connect(g); o.start(when); o.stop(when + 0.06);
@@ -390,7 +431,7 @@ class Engine {
       }
       default: { // conga / perc
         const o = ctx.createOscillator(); o.type = 'sine';
-        const base = idx === 14 ? 230 : 330;
+        const base = (idx === 14 ? 230 : 330) * rate;
         o.frequency.setValueAtTime(base * 1.3, when);
         o.frequency.exponentialRampToValueAtTime(base, when + 0.05);
         g.gain.setValueAtTime(vel * 0.7, when);
@@ -428,39 +469,44 @@ class Engine {
     this.voices.clear();
   }
 
+  /** §6.5 — scheduler runs per tick (1/96 note = 1/6 of a 16th) so 1/32 and
+   *  triplet step sizes land between 16th positions. `this.step` counts ticks. */
   schedule() {
     const ctx = this.ctx!;
     const s = usePush.getState();
     const spb = 60 / s.bpm; // sec per beat
     const stepDur = spb / 4; // 16th
+    const tickDur = stepDur * TICK;
     while (this.nextStepTime < ctx.currentTime + 0.12) {
-      const step = this.step;
+      const tick = this.step;
+      const step16 = Math.floor(tick / 6); // whole-16th index for swing/metronome/UI
       let when = this.nextStepTime;
-      if (s.swing > 0 && step % 2 === 1) when += stepDur * s.swing * 0.6;
+      if (s.swing > 0 && step16 % 2 === 1) when += stepDur * s.swing * 0.6;
       // metronome
-      if (s.metronome && step % 4 === 0) this.click(when, step % 16 === 0);
+      if (tick % 6 === 0 && s.metronome && step16 % 4 === 0) this.click(when, step16 % 16 === 0);
       // sequence tracks
       s.tracks.forEach((t, ti) => {
         if (t.playingClip < 0) return;
         const clip = t.clips[t.playingClip];
         if (!clip.exists || !this.audible(t, s.tracks)) return;
-        const cs = step % clip.length;
+        const ct = tick % Math.round(clip.length * 6); // clip position in ticks
         const out = this.trackGains[ti];
         out.gain.value = t.volume;
-        clip.notes.filter((n) => n.step === cs).forEach((n) => {
-          if (t.kind === 'drum') this.drum(n.note, n.vel, when, out);
+        clip.notes.filter((n) => !n.muted && Math.round(n.step * 6) === ct).forEach((n) => {
+          if (t.kind === 'drum') this.drum(n.note, n.vel, when, out, ti);
           else {
             const v = new Voice(ctx, out, n.note, n.vel, t.params, when);
             v.release(when + stepDur * 3.5);
           }
         });
       });
-      const ui = step;
-      const delay = Math.max(0, (when - ctx.currentTime) * 1000);
-      setTimeout(() => {
-        if (usePush.getState().playing) usePush.setState({ currentStep: ui });
-      }, delay);
-      this.nextStepTime += stepDur;
+      if (tick % 6 === 0) {
+        const delay = Math.max(0, (when - ctx.currentTime) * 1000);
+        setTimeout(() => {
+          if (usePush.getState().playing) usePush.setState({ currentStep: step16 });
+        }, delay);
+      }
+      this.nextStepTime += tickDur;
       this.step++;
     }
   }

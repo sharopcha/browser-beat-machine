@@ -1,8 +1,8 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { engine } from '../audio/engine';
 import { initTrackpad, onTouchFrame, pressureNorm, trackpadVelocity } from '../input/trackpad';
-import { usePush } from '../state/store';
-import { COLOR_PADS, DRUM_NAMES, RATE_STEPS, SCALES } from '../types';
+import { pageSteps16, stepLen16, usePush } from '../state/store';
+import { COLOR_PADS, RATE_STEPS, SCALES, VEL16, isTripletSize } from '../types';
 
 /** Note for pad at row (0=top) col in note mode */
 function padNote(row: number, col: number, scaleIdx: number, root: number, octave: number, layout: number) {
@@ -146,6 +146,14 @@ function useKeyboardPads() {
         if (e.key === 'Escape' || e.key === 'ArrowLeft') { e.preventDefault(); st.toggleSets(); return; }
         return;
       }
+      // §6.4 — per-pad Hot-Swap list navigation
+      if (st.padSwap) {
+        const count = st.padCount();
+        if (e.key === 'ArrowUp') { e.preventDefault(); usePush.setState({ padSwapSel: (st.padSwapSel - 1 + count) % count }); return; }
+        if (e.key === 'ArrowDown') { e.preventDefault(); usePush.setState({ padSwapSel: (st.padSwapSel + 1) % count }); return; }
+        if (e.key === 'Enter') { e.preventDefault(); st.padSwapLoad(); return; }
+        if (e.key === 'Escape') { e.preventDefault(); usePush.setState({ padSwap: false }); return; }
+      }
       // Browse / Hot-Swap Mode: arrows/Enter navigate the display, Escape closes
       if (st.browse || st.swap) {
         if (e.key === 'ArrowUp') { e.preventDefault(); st.browseNav('up'); return; }
@@ -155,8 +163,24 @@ function useKeyboardPads() {
         if (e.key === 'Enter') { e.preventDefault(); st.browseNav('enter'); return; }
         if (e.key === 'Escape') { e.preventDefault(); usePush.setState({ browse: false, swap: false, browsePath: [], browseSel: 0 }); return; }
       }
-      if (e.key === 'ArrowUp') { e.preventDefault(); usePush.setState({ octave: Math.min(7, st.octave + 1) }); st.showMessage(`Octave ${Math.min(7, st.octave + 1)}`); return; }
-      if (e.key === 'ArrowDown') { e.preventDefault(); usePush.setState({ octave: Math.max(0, st.octave - 1) }); st.showMessage(`Octave ${Math.max(0, st.octave - 1)}`); return; }
+      const drumTrack = st.tracks[st.selected].kind === 'drum' && st.mode !== 'session';
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (drumTrack) { // §6.1 — move the 16-pad window (Shift = single row)
+          const max = Math.max(0, st.padCount() - 16);
+          const nb = Math.min(max, st.drumBase + (e.shiftKey ? 4 : 16));
+          usePush.setState({ drumBase: nb }); st.showMessage(`Pads ${nb + 1}–${nb + 16}`);
+        } else { usePush.setState({ octave: Math.min(7, st.octave + 1) }); st.showMessage(`Octave ${Math.min(7, st.octave + 1)}`); }
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (drumTrack) {
+          const nb = Math.max(0, st.drumBase - (e.shiftKey ? 4 : 16));
+          usePush.setState({ drumBase: nb }); st.showMessage(`Pads ${nb + 1}–${nb + 16}`);
+        } else { usePush.setState({ octave: Math.max(0, st.octave - 1) }); st.showMessage(`Octave ${Math.max(0, st.octave - 1)}`); }
+        return;
+      }
       if (e.key === 'ArrowLeft') { e.preventDefault(); usePush.setState({ root: (st.root + 11) % 12 }); return; }
       if (e.key === 'ArrowRight') { e.preventDefault(); usePush.setState({ root: (st.root + 1) % 12 }); return; }
 
@@ -179,14 +203,18 @@ function useKeyboardPads() {
       // DRUM: keys play the 4x4 drum pads; Shift+keys toggle sequencer steps
       if (st.mode === 'drum' || t.kind === 'drum') {
         if (shifted) {
+          const perRow = isTripletSize(st.stepSize) ? 6 : 8;
+          if (cell.col >= perRow) return;
+          const size16 = stepLen16(st);
+          const step = (cell.row * perRow + cell.col) * size16;
           const ci = t.playingClip >= 0 ? t.playingClip : 0;
           const clipLen = t.clips[ci].length;
-          const step = cell.row * 8 + cell.col;
-          st.toggleStep(st.selected, 36 + st.selectedDrumPad, step % clipLen);
+          if (step >= clipLen) return;
+          st.toggleStep(st.selected, 36 + st.selectedDrumPad, step);
           return;
         }
         if (cell.col >= 4) return;
-        const padIdx = (3 - cell.row) * 4 + cell.col;
+        const padIdx = st.drumBase + (3 - cell.row) * 4 + cell.col;
         const note = 36 + padIdx;
         const idx = 100 + padIdx;
         usePush.setState({ selectedDrumPad: padIdx });
@@ -249,14 +277,8 @@ export default function PadGrid() {
   const t = s.tracks[s.selected];
   useKeyboardPads();
 
-  const velFromEvent = useCallback((e: React.PointerEvent) => {
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const y = (e.clientY - r.top) / r.height;
-    return Math.min(1, Math.max(0.2, 1.1 - y));
-  }, []);
-
-  // ---------- TRACK COLOR OPTIONS (§4.2.2) ----------
-  if (s.trackOptions != null) {
+  // ---------- TRACK COLOR OPTIONS (§4.2.2) / PAD COLOR (§6.4.1) ----------
+  if (s.trackOptions != null || s.padColorPick != null) {
     return (
       <div className="padgrid">
         {COLOR_PADS.map((c, i) => (
@@ -264,8 +286,15 @@ export default function PadGrid() {
             key={i}
             className={`pad colorpad ${c ? '' : 'off'}`}
             style={c ? ({ background: c, boxShadow: `0 0 10px ${c}66` } as React.CSSProperties) : undefined}
-            title={c ? 'Set track color' : undefined}
-            onPointerDown={() => c && s.setTrackColor(c)}
+            title={c ? (s.padColorPick != null ? 'Set pad color' : 'Set track color') : undefined}
+            onPointerDown={() => {
+              if (!c) return;
+              if (s.padColorPick != null) {
+                s.setPadCfg(s.padColorPick, { color: c });
+                usePush.setState({ padColorPick: null });
+                s.showMessage(`${s.padName(s.padColorPick)} color set`);
+              } else s.setTrackColor(c);
+            }}
           />
         ))}
       </div>
@@ -303,86 +332,260 @@ export default function PadGrid() {
     );
   }
 
-  // ---------- DRUM MODE ----------
+  // ---------- DRUM MODE (§6) ----------
   if (s.mode === 'drum' || t.kind === 'drum') {
-    const ci = t.playingClip >= 0 ? t.playingClip : 0;
-    const clip = t.clips[ci];
-    const stepsShown = 32;
+    return <DrumGrid />;
+  }
+
+  // ---------- NOTE MODE ----------
+  return <NoteGrid />;
+}
+
+/* =====================================================================
+   §6 — Drum grid: Loop Selector (§6.1) / 16 Velocities (§6.2) / 64 Pads (§6.3)
+   ===================================================================== */
+
+const SOLO_BLUE = '#1d3fae'; // §6.1 — "Dark blue — this pad is soloed"
+const q6 = (x: number) => Math.round(x * 6); // compare steps in ticks
+
+function DrumGrid() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+  const ci = t.playingClip >= 0 ? t.playingClip : 0;
+  const clip = t.clips[ci];
+  const size16 = stepLen16(s);
+  const triplet = isTripletSize(s.stepSize);
+  const perRow = triplet ? 6 : 8;
+  const page16 = pageSteps16(s);
+  const pages = Math.max(1, Math.ceil(clip.length / page16));
+  const play16 = s.playing && s.currentStep >= 0 ? ((s.currentStep % clip.length) + clip.length) % clip.length : -1;
+  const playPage = play16 >= 0 ? Math.floor(play16 / page16) : 0;
+  // §6.1 — auto-follow keeps the play position visible unless a page is locked
+  const viewStartPage = s.pageLock != null ? Math.min(s.pageLock, pages - 1) : Math.floor(playPage / 2) * 2;
+  const viewStart16 = viewStartPage * page16;
+  const padCount = s.padCount();
+  const altActive = s.layoutAlt || s.layoutLocked; // hold Layout / Shift+Layout (§6.1–6.3)
+  const anyPadSolo = Object.values(t.pads ?? {}).some((p) => p.solo);
+
+  const stepDown = useRef<Map<number, { had: boolean; at: number }>>(new Map());
+  const lastLenTap = useRef<{ page: number; at: number } | null>(null);
+
+  const noteOf = (padIdx: number) => 36 + padIdx;
+  const selNote = noteOf(s.selectedDrumPad);
+
+  const velFromEvent = (e: React.PointerEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const y = (e.clientY - r.top) / r.height;
+    return Math.min(1, Math.max(0.2, 1.1 - y));
+  };
+
+  /* ---- §6.5 step sequencer pad ---- */
+  const renderStep = (row: number, col: number, key: number, hint = '') => {
+    if (col >= perRow) return <button key={key} className="pad off" title="Inactive (triplet step size)" />;
+    const abs = viewStart16 + (row * perRow + col) * size16;
+    if (abs >= clip.length) return <button key={key} className="pad off" />;
+    const noteObj = clip.exists ? clip.notes.find((n) => q6(n.step) === q6(abs) && n.note === selNote) : undefined;
+    const isPlayhead = play16 >= 0 && play16 >= abs && play16 < abs + size16;
+    return (
+      <button
+        key={key}
+        className={[
+          'pad step',
+          noteObj ? 'on' : '',
+          noteObj?.muted ? 'stepmuted' : '',
+          isPlayhead ? (s.recording ? 'playhead rec' : 'playhead') : '',
+          col % 4 === 0 ? 'beat' : '',
+        ].join(' ')}
+        style={{ '--pad-color': t.color, ...(noteObj && !noteObj.muted ? { opacity: 0.45 + noteObj.vel * 0.55 } : {}) } as React.CSSProperties}
+        title={`Step ${Math.round(abs / size16) + 1} · hold: edit velocity · Mute held: mute note`}
+        onPointerDown={() => {
+          const st = usePush.getState();
+          if (st.muteHeld) { st.muteStepAt(selNote, abs); usePush.setState({ muteConsumed: true }); return; }
+          stepDown.current.set(key, { had: !!noteObj, at: performance.now() });
+          usePush.setState({ heldStep: abs });
+          if (!noteObj) st.toggleStep(st.selected, selNote, abs); // add immediately; playback starts (§6.1)
+        }}
+        onPointerUp={() => {
+          const info = stepDown.current.get(key);
+          stepDown.current.delete(key);
+          usePush.setState({ heldStep: null });
+          // a quick tap on an existing step deletes it; a hold leaves it (velocity editing)
+          if (info?.had && performance.now() - info.at < 300) {
+            usePush.getState().toggleStep(usePush.getState().selected, selNote, abs);
+          }
+        }}
+        onPointerLeave={() => { stepDown.current.delete(key); }}
+      >
+        {hint && <span className="key-hint">{hint}</span>}
+      </button>
+    );
+  };
+
+  /* ---- §6.1 drum pad (real-time playing) ---- */
+  const renderDrumPad = (padIdx: number, key: number, hint = '') => {
+    const cfg = t.pads?.[padIdx] ?? {};
+    const filled = padIdx < padCount;
+    const selected = s.selectedDrumPad === padIdx;
+    const idx = 100 + padIdx;
+    const note = noteOf(padIdx);
+    const seqOn = play16 >= 0 && clip.notes.some((n) => !n.muted && n.note === note && q6(n.step) === q6(Math.floor(play16)));
+    const playing = s.heldPads[idx] || seqOn;
+    const base = cfg.color ?? t.color;
+    const flashing = s.padSwap && selected; // §6.4 — selected pad flashes in per-pad Hot-Swap
+    return (
+      <button
+        key={key}
+        className={[
+          'pad drum',
+          !filled ? 'empty' : '',
+          selected ? 'sel' : '',
+          playing ? 'playing' : '',
+          cfg.solo ? 'soloed' : '',
+          cfg.mute || (anyPadSolo && !cfg.solo) ? 'padmuted' : '',
+          flashing ? 'swapflash' : '',
+        ].join(' ')}
+        style={{ '--pad-color': cfg.solo ? SOLO_BLUE : base } as React.CSSProperties}
+        title={`${s.padName(padIdx)} — Shift+tap: color · Select held: select · Mute/Solo held: mute/solo · Delete held: clear steps · Duplicate held: copy pad`}
+        onPointerDown={(e) => {
+          const st = usePush.getState();
+          if (st.shift) { usePush.setState({ padColorPick: padIdx }); return; } // §6.4.1
+          if (st.selectHeld) { usePush.setState({ selectedDrumPad: padIdx }); return; } // §6.4
+          if (st.deleteHeld) { st.deletePadSteps(padIdx); usePush.setState({ deleteConsumed: true }); return; } // §6.5
+          if (st.muteHeld) { st.setPadCfg(padIdx, { mute: !cfg.mute }); usePush.setState({ muteConsumed: true }); return; } // §6.5
+          if (st.soloHeld) { st.setPadCfg(padIdx, { solo: !cfg.solo }); usePush.setState({ soloConsumed: true }); return; } // §6.5
+          if (st.duplicateHeld) { // §6.4.1
+            usePush.setState({ duplicateConsumed: true });
+            if (st.duplicateSrc == null) usePush.setState({ duplicateSrc: padIdx });
+            else { st.copyPad(st.duplicateSrc, padIdx); usePush.setState({ duplicateSrc: null }); }
+            return;
+          }
+          if (st.padSwap) { usePush.setState({ selectedDrumPad: padIdx, padSwapSel: (t.pads?.[padIdx]?.source ?? padIdx) % padCount }); return; } // §6.4
+          if (!filled) return;
+          usePush.setState({ selectedDrumPad: padIdx });
+          startNote(idx, note, trackpadVelocity() ?? velFromEvent(e));
+        }}
+        onPointerUp={() => s.heldPads[idx] && endNote(idx, note)}
+        onPointerLeave={() => s.heldPads[idx] && endNote(idx, note)}
+      >
+        {hint && <span className="key-hint">{hint}</span>}
+        {filled && <span className="pad-label">{s.padName(padIdx)}</span>}
+      </button>
+    );
+  };
+
+  /* ---- §6.1 loop-length pad (one page of steps each) ---- */
+  const renderLenPad = (page: number, key: number) => {
+    const inLoop = page < pages;
+    const isPlayPage = play16 >= 0 && playPage === page;
+    const isLocked = s.pageLock === page;
+    return (
+      <button
+        key={key}
+        className={`pad lenpad ${inLoop ? 'on' : ''} ${isPlayPage ? 'playpage' : ''} ${isLocked ? 'locked' : ''}`}
+        style={{ '--pad-color': t.color } as React.CSSProperties}
+        title={`Page ${page + 1} — tap: lock view · double-tap: loop = this page · hold + tap another: set loop · Delete held: clear page · Duplicate held: copy page`}
+        onPointerDown={() => {
+          const st = usePush.getState();
+          if (st.deleteHeld) { st.clearPage(page); usePush.setState({ deleteConsumed: true }); return; } // §6.5
+          if (st.duplicateHeld) { // §6.5 — copy a page of steps
+            usePush.setState({ duplicateConsumed: true });
+            if (st.dupPageSrc == null) usePush.setState({ dupPageSrc: page });
+            else { st.copyPage(st.dupPageSrc, page); usePush.setState({ dupPageSrc: null }); }
+            return;
+          }
+          if (st.heldLenPad != null && st.heldLenPad !== page) { st.setLoopPages(st.heldLenPad, page); return; } // §6.1 hold+tap
+          const last = lastLenTap.current;
+          lastLenTap.current = { page, at: performance.now() };
+          if (last && last.page === page && performance.now() - last.at < 350) {
+            st.setLoopPages(page, page); // §6.1 double-tap = exactly one page
+            st.showMessage(`Loop: page ${page + 1}`);
+            return;
+          }
+          usePush.setState({ heldLenPad: page });
+        }}
+        onPointerUp={() => {
+          const st = usePush.getState();
+          if (st.heldLenPad === page) {
+            usePush.setState({ heldLenPad: null, pageLock: st.pageLock === page ? null : page }); // §6.1 single tap = view lock
+          }
+        }}
+        onPointerLeave={() => usePush.getState().heldLenPad === page && usePush.setState({ heldLenPad: null })}
+      />
+    );
+  };
+
+  /* ---- §6.2 velocity pad ---- */
+  const renderVelPad = (vi: number, key: number) => {
+    const vel = VEL16[vi] / 127;
+    const selected = Math.abs(s.selVelocity - vel) < 0.5 / 127;
+    return (
+      <button
+        key={key}
+        className={`pad velpad ${selected ? 'sel' : ''}`}
+        style={{ '--vel': 0.18 + vel * 0.82 } as React.CSSProperties}
+        title={`Velocity ${VEL16[vi]}`}
+        onPointerDown={() => {
+          const st = usePush.getState();
+          usePush.setState({ selVelocity: vel });
+          if (st.heldStep != null) { st.setStepVelocity(selNote, st.heldStep, vel); return; } // change a held step's velocity
+          startNote(200 + vi, selNote, vel); // play (works with Repeat too)
+        }}
+        onPointerUp={() => endNote(200 + vi, selNote)}
+        onPointerLeave={() => s.heldPads[200 + vi] && endNote(200 + vi, selNote)}
+      >
+        <span className="vel-num">{VEL16[vi]}</span>
+      </button>
+    );
+  };
+
+  /* ===== §6.3 — 64 Pads layout (quadrants of 16, bottom-left first) ===== */
+  if (s.drumLayout === 2) {
     return (
       <div className="padgrid">
         {Array.from({ length: 64 }, (_, i) => {
           const row = Math.floor(i / 8);
           const col = i % 8;
-          if (row < 4) {
-            // step sequencer: rows 0-3, 32 steps for selected drum pad
-            const step = row * 8 + col;
-            const note = 36 + s.selectedDrumPad;
-            const on = clip.exists && clip.notes.some((n) => n.step === step % clip.length && n.note === note);
-            const isPlayhead = s.playing && s.currentStep % Math.min(clip.length, stepsShown) === step;
-            return (
-              <button
-                key={i}
-                className={`pad step ${on ? 'on' : ''} ${isPlayhead ? 'playhead' : ''} ${col % 4 === 0 ? 'beat' : ''}`}
-                style={{ '--pad-color': t.color } as React.CSSProperties}
-                title={`Step ${step + 1}`}
-                onPointerDown={() => s.toggleStep(s.selected, note, step % clip.length)}
-              >
-                <span className="key-hint">{keyHint('drum', row, col)}</span>
-              </button>
-            );
-          }
-          if (row >= 4 && col < 4) {
-            // 4x4 drum pads, bottom-left; bottom row = first sounds
-            const dr = 7 - row; // 3..0
-            const padIdx = dr * 4 + col;
-            const note = 36 + padIdx;
-            const idx = 100 + padIdx;
-            const selected = s.selectedDrumPad === padIdx;
-            const hint = keyHint('drum', row, col);
-            return (
-              <button
-                key={i}
-                className={`pad drum ${selected ? 'sel' : ''} ${s.heldPads[idx] ? 'held' : ''}`}
-                style={{ '--pad-color': '#facc15' } as React.CSSProperties}
-                title={DRUM_NAMES[padIdx]}
-                onPointerDown={(e) => {
-                  usePush.setState({ selectedDrumPad: padIdx });
-                  startNote(idx, note, velFromEvent(e));
-                }}
-                onPointerUp={() => endNote(idx, note)}
-                onPointerLeave={() => s.heldPads[idx] && endNote(idx, note)}
-              >
-                {hint && <span className="key-hint">{hint}</span>}
-                <span className="pad-label">{DRUM_NAMES[padIdx]}</span>
-              </button>
-            );
-          }
-          // right 4x4: loop length / scene area (dim)
-          const lenIdx = (7 - row) * 4 + (col - 4);
-          const active = clip.exists && Math.ceil(clip.length / 8) - 1 === lenIdx;
-          return (
-            <button
-              key={i}
-              className={`pad lenpad ${active ? 'on' : ''}`}
-              title={`Loop length ${(lenIdx + 1) * 8} steps`}
-              onPointerDown={() => {
-                const st = usePush.getState();
-                const tracks = st.tracks.slice();
-                const tt = { ...tracks[st.selected] };
-                const c = { ...tt.clips[ci], length: (lenIdx + 1) * 8, exists: true };
-                tt.clips = tt.clips.slice();
-                tt.clips[ci] = c;
-                tracks[st.selected] = tt;
-                usePush.setState({ tracks });
-              }}
-            />
-          );
+          // hold Layout → top row shows the loop-length controls (§6.3)
+          if (altActive && row === 0) return renderLenPad(col, i);
+          const quad = (row < 4 ? 2 : 0) + (col < 4 ? 0 : 1); // BL=0 BR=1 TL=2 TR=3
+          const dr = 3 - (row % 4);
+          const padIdx = quad * 16 + dr * 4 + (col % 4);
+          return renderDrumPad(padIdx, i);
         })}
       </div>
     );
   }
 
-  // ---------- NOTE MODE ----------
+  /* ===== §6.1 Loop Selector / §6.2 16 Velocities ===== */
+  // holding (or Shift-locking) Layout swaps the bottom-right area (§6.1/6.2)
+  const rightArea: 'len' | 'vel' = (s.drumLayout === 0) !== altActive ? 'len' : 'vel';
+  return (
+    <div className="padgrid">
+      {Array.from({ length: 64 }, (_, i) => {
+        const row = Math.floor(i / 8);
+        const col = i % 8;
+        if (row < 4) return renderStep(row, col, i, keyHint('drum', row, col));
+        if (col < 4) {
+          const dr = 7 - row; // 3..0, bottom row = first sounds
+          return renderDrumPad(s.drumBase + dr * 4 + col, i, keyHint('drum', row, col));
+        }
+        const local = (7 - row) * 4 + (col - 4); // bottom row first
+        return rightArea === 'len' ? renderLenPad((row - 4) * 4 + (col - 4), i) : renderVelPad(local, i);
+      })}
+    </div>
+  );
+}
+
+function NoteGrid() {
+  const s = usePush();
+  const t = s.tracks[s.selected];
+
+  const velFromEvent = useCallback((e: React.PointerEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const y = (e.clientY - r.top) / r.height;
+    return Math.min(1, Math.max(0.2, 1.1 - y));
+  }, []);
+
   return (
     <div className="padgrid">
       {Array.from({ length: 64 }, (_, i) => {
