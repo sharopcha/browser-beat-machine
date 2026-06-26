@@ -179,7 +179,7 @@ function FilterCurve({ type, freq, res, color }: { type: number; freq: number; r
   return <canvas ref={ref} width={210} height={86} className="disp-canvas" />;
 }
 
-// Push 3-style knob arc: gray base ring with a gap at the bottom,
+// Hardware-style knob arc: gray base ring with a gap at the bottom,
 // filled in the track color as the value increases.
 function KnobArc({ value, color }: { value: number; color: string }) {
   const r = 14, cx = 17, cy = 17;
