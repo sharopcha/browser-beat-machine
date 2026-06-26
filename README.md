@@ -1,5 +1,7 @@
 # Browser Beat Machine
 
+![Browser Beat Machine](./beat-machine.png)
+
 A grid-based groovebox that runs entirely in the browser, built with Vite + React + TypeScript + Zustand and the Web Audio API. Synths and the default drum kit are synthesized in the browser; real drum sample kits (CR-78, LinnDrum, KPR-77, R8, and more) stream on demand from the free Tone.js sample CDN — no API key required.
 
 > **Disclaimer:** This is an independent, non-commercial hobby project. It is not affiliated with, authorized by, or endorsed by any hardware or software manufacturer. All product names, trademarks, and brands referenced are the property of their respective owners.
